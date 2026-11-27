@@ -329,7 +329,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 | **M1** | 网卡枚举 + 组播/单播发送 + FFmpeg 封装 + CLI | 完成（本机回环；跨机待测） | `mcastctl send ...` 后另一台机器 VLC 稳定播放，码率/丢包可见 |
 | **M2** | 服务端 + REST/WS + 任务持久化 + 网页端 + 接收监测 | 完成（本机联调；跨机待测） | 浏览器新建任务、启停、实时曲线；服务重启任务保留；两路并发；路径穿越拒绝；断流恢复 |
 | **M3** | Qt6 桌面客户端 | 完成（本机验证核心链路） | 网卡下拉、任务列表、一键启停、状态卡片、日志/监测、VLC |
-| **M4** | 采集/屏幕/转码/录制/多目的地 | 进行中：多目的地 + TS 录制 + H.264/AAC 转码已完成 | 采集卡推流、同时推两个组播、录制存档 |
+| **M4** | 采集/屏幕/转码/录制/多目的地 | 进行中：多目的地、TS 录制、H.264/AAC、屏幕捕获、DirectShow 采集卡、CPU/GPU 编码已完成 | 采集卡推流、同时推两个组播、录制存档 |
 | **M5** | 更多输出协议：RTMP/SRT/RTSP/HLS | 待开始 | 同一任务可切换协议；RTMP/SRT 推流可被服务端稳定接收 |
 
 ---
@@ -483,8 +483,8 @@ Pipeline（解封装/封装）
 
 ### 17.3 后续
 
-- 采集卡 / 屏幕捕获输入
-- 硬件编码、分辨率缩放
+- 采集卡输入
+- 分辨率缩放、硬件编码已部分完成（见第 19 节）
 - 多目的地独立网卡、录制切片/清理
 
 ---
@@ -502,4 +502,38 @@ Pipeline（解封装/封装）
   - `muxrate=0` 时按 `video_bitrate + 音频码率` 估算 CBR
 - copy 路径保持原样，转码是显式开关
 - 新增依赖：`libswscale`；FFmpeg 需带 libx264 与 AAC 编码器
-- 当前为纯软件编码，4K 高帧率可能无法实时；硬件编码/缩放留后续
+- 软件编码 CPU 4K 高帧率可能无法实时；现已支持硬件编码选择
+
+---
+
+## 19. M4 第三批：屏幕捕获与 CPU/GPU 编码
+
+- 输入：
+  - `source.type = file / url / screen`
+  - 屏幕字段 `source.screen = {fps, x, y, width, height, draw_mouse}`；宽高为 0 表示全屏
+  - 用 FFmpeg `gdigrab` 打开 `desktop`；区域通过 `video_size / offset_x / offset_y`
+- 屏幕源优先走 DXGI `ddagrab` + `hwdownload`，失败回退 gdigrab；减少 GDI 捕获延迟和鼠标卡顿
+- 屏幕捕获强制 H.264 转码；没有音频时输出纯视频 TS
+- 编码器：
+  - `encode.video_encoder = auto / cpu / nvidia / intel / amd`
+  - auto 顺序：NVENC → QSV → AMF → libx264；打不开就回退
+  - 按编码器支持选择 YUV420P/NV12；x264 使用 preset + zerolatency，硬件使用低延迟 preset/tune
+  - 新增链接 `libavdevice`，pipeline 初始化时 `avdevice_register_all()`
+
+---
+
+## 20. M4 第四批：DirectShow 采集卡
+
+- 输入：
+  - `source.type = capture`
+  - `source.capture = {video, audio, fps, width, height, rtbufsize_mb}`
+  - dshow URL：`video=<friendly name>[:audio=<friendly name>]`
+- 设备枚举：
+  - `GET /api/v1/devices` 使用 `avdevice_list_input_sources`
+  - 返回 `video[] / audio[]`，每项 `{name, description, id}`
+- 编码：
+  - 采集输入强制转码；rawvideo/MJPEG 走 CPU/GPU H.264
+  - 采集音频 PCM 先 resample，再通过 `AVAudioFifo` 切成编码器 frame_size（AAC 1024）后编码
+  - 处理 PCM 未指定 channel layout 的情况，按声道数生成默认布局
+- 低码率发送：
+  - 发送令牌桶 burst 至少容纳一个 `pkt_size`，避免 <2 Mbps 时永远凑不满一个包

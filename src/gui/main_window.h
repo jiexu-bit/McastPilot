@@ -9,9 +9,13 @@
 class ApiClient;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QPushButton;
+class QSystemTrayIcon;
 class QTableWidget;
 class QTimer;
+class QCloseEvent;
+class QEvent;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -19,11 +23,20 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
 
+protected:
+    void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
+
 private:
     void buildUi();
     void connectServer();
     void manualConnect();
     bool startLocalDaemon();
+    void stopOwnedDaemon();
+    void createTrayIcon();
+    void showFromTray();
+    void hideToTray();
+    void quitApp();
     void refreshHealth();
     void refreshTasks();
     void refreshNics();
@@ -37,6 +50,7 @@ private:
     void showError(const QString& title, const QString& error);
 
     void newTask();
+    void copyTask();
     void editTask();
     void startTask();
     void stopTask();
@@ -50,6 +64,7 @@ private:
     QLineEdit* token_;
     QPushButton* connect_button_;
     QLabel* status_label_;
+    QLabel* local_ip_label_;
     QLabel* tasks_card_;
     QLabel* running_card_;
     QLabel* bitrate_card_;
@@ -57,6 +72,7 @@ private:
     QTableWidget* table_;
 
     QPushButton* new_button_;
+    QPushButton* copy_button_;
     QPushButton* edit_button_;
     QPushButton* start_button_;
     QPushButton* stop_button_;
@@ -70,8 +86,13 @@ private:
     QJsonArray nics_;
     QMap<QString, QJsonObject> task_map_;
     QTimer* poll_timer_;
+    QSystemTrayIcon* tray_icon_ = nullptr;
+    QMenu* tray_menu_ = nullptr;
+    qint64 daemon_pid_ = 0;
     int poll_tick_ = 0;
     bool connected_ = false;
     bool auth_hint_shown_ = false;
     bool local_start_attempted_ = false;
+    bool quitting_ = false;
+    bool tray_hint_shown_ = false;
 };

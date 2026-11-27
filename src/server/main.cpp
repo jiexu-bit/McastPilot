@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0-m3";
+constexpr const char* kVersion = "0.4.0-m4";
 std::atomic<bool> g_stop{false};
 
 void OnSignal(int) { g_stop.store(true); }

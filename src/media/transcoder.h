@@ -11,6 +11,7 @@ struct AVStream;
 struct AVCodecContext;
 struct AVFrame;
 struct AVPacket;
+struct AVAudioFifo;
 struct SwsContext;
 struct SwrContext;
 
@@ -19,8 +20,14 @@ namespace mcast {
 struct TranscodeSettings {
     int video_bitrate = 4000000;
     int audio_bitrate = 128000;
+    int video_width = 0;
+    int video_height = 0;
+    std::string rate_control = "cbr";
+    int quality = 23;
+    bool force_cfr = false;
     std::string preset = "veryfast";
     int gop = 0;
+    std::string video_encoder = "auto";
 };
 
 // Decodes input audio/video and re-encodes to H.264 + AAC for the mpegts
@@ -44,6 +51,7 @@ public:
     void Close();
 
     size_t OutputStreamCount() const { return states_.size(); }
+    const std::string& SelectedVideoEncoder() const { return selected_video_encoder_; }
 
 private:
     struct State {
@@ -57,9 +65,11 @@ private:
         SwrContext* swr = nullptr;
         AVFrame* decoded = nullptr;
         AVFrame* converted = nullptr;
+        AVAudioFifo* audio_fifo = nullptr;
         AVPacket* packet = nullptr;
         int64_t next_pts = 0;
         int64_t last_pts = 0;
+        int64_t frame_duration = 1;
         bool audio = false;
     };
 
@@ -76,6 +86,7 @@ private:
     std::unordered_map<int, State*> by_input_;
     AVFormatContext* output_ = nullptr;
     TranscodeSettings settings_;
+    std::string selected_video_encoder_;
 };
 
 }  // namespace mcast

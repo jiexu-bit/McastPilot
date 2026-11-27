@@ -18,7 +18,24 @@ struct TaskSpec {
     std::string id;
     std::string name;
     std::string input;
+    std::string source_type;  // file / url / screen (empty = infer)
     bool loop = false;
+
+    // screen capture (Windows gdigrab); full desktop when width/height are 0
+    int screen_fps = 30;
+    int screen_x = 0;
+    int screen_y = 0;
+    int screen_width = 0;
+    int screen_height = 0;
+    bool screen_draw_mouse = true;
+
+    // DirectShow capture card / webcam
+    std::string capture_video;
+    std::string capture_audio;
+    int capture_fps = 30;
+    int capture_width = 0;
+    int capture_height = 0;
+    int capture_rtbufsize_mb = 32;
 
     std::string group;
     uint16_t port = 5000;
@@ -29,8 +46,13 @@ struct TaskSpec {
     std::string encode_mode = "copy";
     int video_bitrate = 4000000;
     int audio_bitrate = 128000;
+    int video_width = 0;   // 0 = keep source size
+    int video_height = 0;
+    std::string rate_control = "cbr";  // cbr / vbr
+    int quality = 23;                  // CRF/QVBR quality when vbr
     std::string preset = "veryfast";
     int gop = 0;
+    std::string video_encoder = "auto";
     std::string nic;
     int ttl = 16;
     int dscp = 0;

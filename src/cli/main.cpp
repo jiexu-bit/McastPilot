@@ -137,7 +137,7 @@ void Usage() {
         "      --group 239.1.1.1 --port 5000 --nic 192.168.1.10 --ttl 16\n"
         "  mcastctl send --input rtsp://10.0.0.5/live --group 239.1.1.2 --port 5000 \\\n"
         "      --nic 192.168.1.10 --muxrate 8000000\n",
-        "0.3.0-m3");
+        "0.4.0-m4");
 }
 
 int CmdNics(int argc, char** argv) {
@@ -419,7 +419,7 @@ int main(int argc, char** argv) {
             Usage();
             result = 0;
         } else if (command == "--version" || command == "-V") {
-            std::printf("mcastctl 0.3.0-m3\n");
+            std::printf("mcastctl 0.4.0-m4\n");
             result = 0;
         } else {
             std::fprintf(stderr, "unknown command: %s\n\n", command.c_str());

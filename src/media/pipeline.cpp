@@ -12,6 +12,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavdevice/avdevice.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/dict.h>
@@ -59,6 +60,10 @@ void FfmpegLogCallback(void* ptr, int level, const char* fmt, va_list args) {
     char line[1024];
     std::vsnprintf(line, sizeof(line), fmt, args);
     if (std::strstr(line, "dts < pcr, TS is invalid") != nullptr) return;
+    // Expected when auto-probing hardware encoders on a machine without that GPU.
+    if (std::strstr(line, "Cannot load nvcuda.dll") != nullptr) return;
+    if (std::strstr(line, "Error creating a MFX session") != nullptr) return;
+    if (std::strstr(line, "mfx implementation is not supported") != nullptr) return;
     if (level <= AV_LOG_WARNING) {
         LogExternal(level <= AV_LOG_ERROR ? LogLevel::Error : LogLevel::Warn, line);
     }
@@ -67,6 +72,7 @@ void FfmpegLogCallback(void* ptr, int level, const char* fmt, va_list args) {
 void InstallFfmpegLogFilter() {
     static std::once_flag once;
     std::call_once(once, [] {
+        avdevice_register_all();
         avformat_network_init();
         av_log_set_level(AV_LOG_WARNING);
         av_log_set_callback(&FfmpegLogCallback);
@@ -248,12 +254,105 @@ void Pipeline::ReaderLoop() {
         ic->interrupt_callback.callback = &Pipeline::InterruptCallback;
         ic->interrupt_callback.opaque = this;
 
-        av_dict_set(&opts, "rw_timeout", "10000000", 0);  // 10 s for network I/O
-        int ret = avformat_open_input(&ic, config_.input.c_str(), nullptr, &opts);
-        av_dict_free(&opts);
-        if (ret < 0) {
-            error = "cannot open input '" + config_.input + "': " + AvError(ret);
-            break;
+        const bool screen = config_.source_type == "screen";
+        const bool capture = config_.source_type == "capture";
+        const AVInputFormat* input_format = nullptr;
+        const char* input_url = config_.input.c_str();
+        std::string screen_size;
+        std::string capture_url;
+        bool screen_dxgi = false;
+        if (screen) {
+            // Prefer DXGI Desktop Duplication via FFmpeg's ddagrab filter. It
+            // includes the cursor and avoids gdigrab's GDI round-trip, which
+            // is the main source of mouse stutter. Fall back to gdigrab if
+            // DXGI/lavfi is unavailable.
+            const AVInputFormat* lavfi = av_find_input_format("lavfi");
+            if (lavfi) {
+                input_format = lavfi;
+                std::string graph = "ddagrab=output_idx=0:framerate=" +
+                                    std::to_string(config_.screen_fps) +
+                                    ":draw_mouse=" + (config_.screen_draw_mouse ? "1" : "0");
+                if (config_.screen_width > 0 && config_.screen_height > 0) {
+                    screen_size = std::to_string(config_.screen_width) + "x" +
+                                  std::to_string(config_.screen_height);
+                    graph += ":video_size=" + screen_size;
+                    graph += ":offset_x=" + std::to_string(config_.screen_x);
+                    graph += ":offset_y=" + std::to_string(config_.screen_y);
+                }
+                graph += ",hwdownload,format=bgra";
+                input_url = graph.c_str();
+                int dxgi_ret = avformat_open_input(&ic, input_url, lavfi, &opts);
+                av_dict_free(&opts);
+                if (dxgi_ret >= 0) {
+                    screen_dxgi = true;
+                } else {
+                    LOG_WARN("DXGI screen capture unavailable: %s; falling back to gdigrab",
+                             AvError(dxgi_ret).c_str());
+                    if (ic) avformat_close_input(&ic);
+                    ic = avformat_alloc_context();
+                    if (!ic) {
+                        error = "avformat_alloc_context failed";
+                        break;
+                    }
+                    ic->interrupt_callback.callback = &Pipeline::InterruptCallback;
+                    ic->interrupt_callback.opaque = this;
+                }
+            }
+
+            if (!screen_dxgi) {
+                input_format = av_find_input_format("gdigrab");
+                if (!input_format) {
+                    error = "screen capture is unavailable (FFmpeg gdigrab not built)";
+                    break;
+                }
+                input_url = "desktop";
+                av_dict_set(&opts, "framerate", std::to_string(config_.screen_fps).c_str(), 0);
+                av_dict_set(&opts, "draw_mouse", config_.screen_draw_mouse ? "1" : "0", 0);
+                if (config_.screen_width > 0 && config_.screen_height > 0) {
+                    screen_size = std::to_string(config_.screen_width) + "x" +
+                                  std::to_string(config_.screen_height);
+                    av_dict_set(&opts, "video_size", screen_size.c_str(), 0);
+                    av_dict_set(&opts, "offset_x", std::to_string(config_.screen_x).c_str(), 0);
+                    av_dict_set(&opts, "offset_y", std::to_string(config_.screen_y).c_str(), 0);
+                }
+            }
+        } else if (capture) {
+            input_format = av_find_input_format("dshow");
+            if (!input_format) {
+                error = "capture is unavailable (FFmpeg dshow not built)";
+                break;
+            }
+            if (!config_.capture_video.empty()) {
+                capture_url = "video=" + config_.capture_video;
+            }
+            if (!config_.capture_audio.empty()) {
+                if (!capture_url.empty()) capture_url += ":";
+                capture_url += "audio=" + config_.capture_audio;
+            }
+            if (capture_url.empty()) {
+                error = "capture video or audio device is required";
+                break;
+            }
+            input_url = capture_url.c_str();
+            av_dict_set(&opts, "framerate", std::to_string(config_.capture_fps).c_str(), 0);
+            av_dict_set(&opts, "rtbufsize",
+                        (std::to_string(config_.capture_rtbufsize_mb) + "M").c_str(), 0);
+            if (config_.capture_width > 0 && config_.capture_height > 0) {
+                screen_size = std::to_string(config_.capture_width) + "x" +
+                              std::to_string(config_.capture_height);
+                av_dict_set(&opts, "video_size", screen_size.c_str(), 0);
+            }
+        } else {
+            av_dict_set(&opts, "rw_timeout", "10000000", 0);  // 10 s for network I/O
+        }
+        int ret = 0;
+        if (!screen_dxgi) {
+            ret = avformat_open_input(&ic, input_url, input_format, &opts);
+            av_dict_free(&opts);
+            if (ret < 0) {
+                error = "cannot open input '" + std::string(input_url) + "': " + AvError(ret);
+                break;
+            }
         }
 
         ret = avformat_find_stream_info(ic, nullptr);
@@ -262,7 +361,17 @@ void Pipeline::ReaderLoop() {
             break;
         }
 
-        LOG_INFO("input: %s", config_.input.c_str());
+        if (screen) {
+            LOG_INFO("input: screen desktop @ %d fps%s (%s)", config_.screen_fps,
+                     config_.screen_width > 0 ? " (region)" : "",
+                     screen_dxgi ? "DXGI" : "gdigrab");
+        } else if (capture) {
+            LOG_INFO("input: capture %s @ %d fps%s", capture_url.c_str(),
+                     config_.capture_fps,
+                     config_.capture_width > 0 ? " (scaled)" : "");
+        } else {
+            LOG_INFO("input: %s", config_.input.c_str());
+        }
         for (unsigned i = 0; i < ic->nb_streams; ++i) {
             AVStream* st = ic->streams[i];
             if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO &&
@@ -290,7 +399,7 @@ void Pipeline::ReaderLoop() {
         }
 
         // --------------------------------------------------------- output ---
-        const bool transcode = config_.encode_mode == "transcode";
+        const bool transcode = screen || capture || config_.encode_mode == "transcode";
         ret = avformat_alloc_output_context2(&oc, nullptr, "mpegts", nullptr);
         if (ret < 0 || !oc) {
             error = "mpegts muxer is unavailable: " + AvError(ret);
@@ -302,8 +411,14 @@ void Pipeline::ReaderLoop() {
             TranscodeSettings settings;
             settings.video_bitrate = config_.video_bitrate;
             settings.audio_bitrate = config_.audio_bitrate;
+            settings.video_width = config_.video_width;
+            settings.video_height = config_.video_height;
+            settings.rate_control = config_.rate_control;
+            settings.quality = config_.quality;
+            settings.force_cfr = config_.force_cfr;
             settings.preset = config_.preset;
             settings.gop = config_.gop;
+            settings.video_encoder = config_.video_encoder;
             transcoder_ = std::make_unique<Transcoder>();
             if (!transcoder_->Configure(ic, stream_map, oc, settings, error)) {
                 setup_ok = false;
@@ -445,8 +560,9 @@ void Pipeline::ReaderLoop() {
             const int64_t start = start_us == AV_NOPTS_VALUE ? 0 : start_us;
             timestamp_offset_us = -start;
             last_input_us = 0;
-            LOG_INFO("transcode: H.264 %d bps, AAC %d bps, preset %s",
-                     config_.video_bitrate, config_.audio_bitrate, config_.preset.c_str());
+            LOG_INFO("transcode: H.264 %d bps, AAC %d bps, preset %s, encoder %s",
+                     config_.video_bitrate, config_.audio_bitrate, config_.preset.c_str(),
+                     transcoder_->SelectedVideoEncoder().c_str());
         } else if (start_us != AV_NOPTS_VALUE && oc->nb_streams > 0) {
             out_shift = -av_rescale_q(start_us, AV_TIME_BASE_Q, oc->streams[0]->time_base);
             LOG_INFO("timestamp alignment: %lld ticks (start %.3f s)",
@@ -636,7 +752,11 @@ void Pipeline::SenderLoop() {
             logged_rate = true;
         }
 
-        const double burst_bytes = bytes_per_second * 0.005;  // 5 ms of slack
+        // Always allow at least one full packet in the burst. Without this,
+        // low muxrates (e.g. 1 Mbps) cap the bucket below pkt_size and the
+        // sender never emits a packet.
+        const double burst_bytes =
+            std::max<double>(static_cast<double>(pkt_size), bytes_per_second * 0.005);
         budget = std::min(burst_bytes, budget + elapsed * bytes_per_second);
 
         int sent = 0;

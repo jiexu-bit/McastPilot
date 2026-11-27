@@ -1,7 +1,7 @@
 # McastPilot 交接文档
 
-> 更新时间：2026-11-18
-> 代码状态：**M1、M2、M3 完成；M4 进行中（多目的地 + 录制 + H.264/AAC 转码已完成）**
+> 更新时间：2026-11-21
+> 代码状态：**M1、M2、M3 完成；M4 进行中（多目的地 + 录制 + H.264/AAC + 屏幕捕获 + DirectShow 采集卡 + CPU/GPU 编码已完成）**
 > 项目目录：`F:\091-Opencode\推流工具`
 > 工具链目录：`F:\091-Opencode\toolchain\msys64`（项目外，可整体删除）
 
@@ -13,12 +13,12 @@
 |---|---|
 | 做什么 | C++ 写的组播/单播 MPEG-TS 推流工具，替代 VLC 那套繁琐点选配置 |
 | 架构 | C/S：`mcastd` 服务端 + 原生 Web 控制台 + Qt6 桌面客户端 |
-| 现在到哪 | **M1/M2/M3 完成，M4 进行中**：发送内核、CLI、服务端、任务管理、REST/WS、网页端、Qt 桌面端、接收监测、多目的地、TS 录制、H.264/AAC 转码 |
+| 现在到哪 | **M1/M2/M3 完成，M4 进行中**：发送内核、CLI、服务端、任务管理、REST/WS、网页端、Qt 桌面端、接收监测、多目的地、TS 录制、H.264/AAC 转码、屏幕捕获、DirectShow 采集卡、CPU/GPU 编码选择 |
 | 产物 | `build\bin\mcastctl.exe`、`build\bin\mcastd.exe`、`build\bin\mcastgui.exe`、`build\bin\web\` |
 | 技术栈 | C++20 / CMake / Ninja / GCC / FFmpeg / cpp-httplib / nlohmann-json / Qt6 / 便携 MSYS2 |
 | 代码量 | `src` 约 7k 行，新增 `task/api/server/gui/web` |
-| 未验证 | **跨机**：B 电脑浏览器/GUI 管理 + VLC 播放仍是唯一未闭环验收项 |
-| 下一步 | M4 剩余：采集卡/屏幕捕获；协议扩展见 DESIGN 第 15 节 |
+| 未验证 | B 电脑跨机收流已实测；浏览器远程管理 + GUI 完整流程仍建议补一次验收 |
+| 下一步 | M4 剩余：录制切片/清理、多目的地独立网卡；协议扩展见 DESIGN 第 15 节 |
 
 ---
 
@@ -28,7 +28,7 @@
 |---|---|
 | 平台 | Windows 优先，网络层抽象，后续可编 Linux |
 | 推流引擎 | FFmpeg，进程内链接，不调 `ffmpeg.exe` |
-| 输入源 | 本地文件循环、网络流转推（M4 补采集/屏幕） |
+| 输入源 | 本地文件循环、网络流转推、Windows 屏幕捕获（gdigrab）、DirectShow 采集卡/摄像头（dshow） |
 | 输出 | UDP 组播（核心）、UDP 单播；RTMP/RTSP/SRT、录制、多目的地属 M4 |
 | 客户端 | **Qt 桌面 GUI 为主**（M3 已完成），Web 为可选远程端（M2 已完成） |
 | 部署 | 先同机，协议按跨机设计 |
@@ -291,7 +291,47 @@ idle → starting → running → stopping → idle
 - CBR：`muxrate=0` 时按 `video_bitrate + 音频码率` 估算；输出仍补空包
 - copy 模式代码路径保持不变，转码是显式开关
 - 新增链接 `libswscale`；要求 FFmpeg 带 libx264/AAC 编码器
-- 当前限制：软件 4K 高帧率可能跟不上实时；无硬件编码、无分辨率缩放
+- 编码器可选：`auto / cpu / nvidia / intel / amd`；`auto` 依次尝试 NVENC → QSV → AMF → libx264，硬件打不开时回退 CPU
+- 硬件编码统一转 `YUV420P` 或 `NV12`（按编码器支持选择）；QSV 使用 `async_depth=1`，NVENC/AMF 使用低延迟模式
+
+### 3.17 Windows 屏幕捕获
+
+- 任务 `source.type = "screen"`，`source.screen = {fps,x,y,width,height,draw_mouse}`
+- 输入固定 `desktop`；`width/height=0` 表示全屏，否则通过 gdigrab 的 `video_size/offset_x/offset_y` 截取区域
+- 屏幕捕获强制 `encode.mode=transcode`；没有音频，输出为纯视频 MPEG-TS
+- `pipeline` 屏幕源优先使用 DXGI `ddagrab` + `hwdownload`，失败回退 gdigrab；新增链接 `libavdevice`
+- 屏幕输入跳过媒体库路径校验；默认不循环，按真实时间采集
+- Web/GUI 增加输入类型、屏幕帧率/区域/鼠标、视频编码器字段
+- 本机实测：DXGI 3440x1440@15 → 1280x720，VBR 3.45 Mbps；800x600@10 gdigrab fallback 3 Mbps，均 0 丢包/错误
+
+### 3.18 DirectShow 采集卡/摄像头
+
+- 任务 `source.type = "capture"`，`source.capture = {video, audio, fps, width, height, rtbufsize_mb}`
+- 输入 URL 形如 `video=Webcam C170:audio=麦克风 (...)`
+- `pipeline` 通过 `av_find_input_format("dshow")` 打开；支持 `framerate`、`video_size`、`rtbufsize`
+- 采集卡通常输出 rawvideo/MJPEG，强制转码；音视频都有时输出 H.264 + AAC
+- `/api/v1/devices` 用 `avdevice_list_input_sources` 枚举 DirectShow 视频/音频设备
+- 修复音频帧大小问题：采集设备一次给 22050 样本，AAC 需要 1024，增加 `AVAudioFifo` 切帧
+- 修复 PCM 声道布局 `UNSPEC` 导致 AAC 打开失败：未知布局按声道数生成默认布局
+- 本机实测：C170 640x480@30 视频 1.2 Mbps/AAC 2.5 Mbps；C170 + 麦克风 15 fps 音视频，0 丢包/错误
+- C170 在 640x480 下不支持 10 fps，设备支持范围以驱动为准
+
+### 3.19 体验与编码修正
+
+- 任务复制：Web/GUI 都支持；自动追加 `#2/#3`
+- 码率编辑改为 Mbps（CBR/视频/音频），视频上限 200 Mbps
+- 转码支持输出宽高缩放（encode.width/height；0=原始）
+- Web 顶栏/设置和 GUI 显示本机 IPv4
+- GUI 最小化/关闭到托盘，托盘退出停止本进程自动启动的 mcastd
+- AMF `ultralowlatency` 会关闭周期 IDR，导致后加入的 VLC 卡首帧；改用 `lowlatency_high_quality` 后 GOP 正常
+- 视频帧 PTS 步进改为按 fps 计算，而不是固定 1/90000 tick
+- 屏幕/采集卡不再按输入时间戳二次 pacing，避免 live source 被错误等待
+- 新增 VBR/质量模式：`encode.rate_control=cbr|vbr`、`quality=1–51`；VBR 时 CBR muxrate 建议 0
+- 关键参数增加悬浮提示（CBR/GOP/Bitrate/Encoder/TTL/DSCP/缓冲等）
+- 修复托盘图标：QIcon 为空时从 `web/mcastpilot.png` 回退；最小化保留任务栏，关闭才进托盘
+- 屏幕捕获优先 DXGI `ddagrab`，失败回退 gdigrab
+- 屏幕/采集卡转码强制 CFR，避免录制 PTS 间隔不均导致一卡一卡
+- Qt 表单按输入类型隐藏无关字段：屏幕/采集卡隐藏文件输入，VBR 禁用 CBR，copy 隐藏编码细节
 
 ---
 
@@ -467,6 +507,18 @@ python tests\udp_receiver.py --group 239.1.1.1 --port 5000 --iface <B 的 IP> --
 | 跨编码 | HEVC 720p → H.264/AAC，ffprobe 输出 H.264 |
 | 转码循环 | 8s 文件连续 12s 跨循环，TS/CC 错误 0 |
 | copy 回归 | copy 模式 4.5 Mbps，0 丢弃/错误 |
+| 屏幕捕获 | 3440x1440 @15 fps，AMD h264_amf，4.5 Mbps，0 丢弃/错误 |
+| 屏幕区域 | 800x600 @10 fps，auto（回退/选择 AMF），3 Mbps，0 丢弃/错误 |
+| 低码率屏幕 | 640x480 @5 fps，1 Mbps，0 丢包；修复低码率令牌桶不满一个包的问题 |
+| 编码器 | CPU libx264、AMD AMF、auto（NVENC/QSV 不可用自动回退）均验证 |
+| 采集卡视频 | C170 640x480@30，H.264 1.2 Mbps / CBR 1.5 Mbps，0 丢弃/错误 |
+| 采集卡音视频 | C170 + 麦克风 @15 fps，H.264 + AAC / CBR 2.5 Mbps，0 丢弃/错误 |
+| 设备枚举 | `/api/v1/devices` 返回 DirectShow 视频/音频设备 |
+| 屏幕缩放/关键帧 | 3440x1440→1280x720@15，2 Mbps；6s 录制 4 个 IDR，后加入 VLC 可恢复 |
+| DXGI 捕获 | 3440x1440→1280x720@15，VBR 3.45 Mbps；`ddagrab` 优先，gdigrab 回退 |
+| CFR 录制 | 30fps 屏幕录制 PTS 间隔稳定 0.0333s，播放平滑 |
+| 任务复制 | “Screen keyframe test” → “#2” 正常 |
+| 码率单位 | Web/GUI 均以 Mbps 编辑，视频上限 200 Mbps |
 
 ---
 
@@ -503,7 +555,7 @@ python tests\udp_receiver.py --group 239.1.1.1 --port 5000 --iface <B 的 IP> --
 
 | 优先级 | 项 | 说明 |
 |---|---|---|
-| **P0** | 跨机未实测 | M2 本机浏览器/接口通过，B 电脑访问 + VLC 播放还没跑 |
+| **P0** | 跨机浏览器/GUI 完整流程 | B 电脑收流已实测；远程新建/启停 + VLC 播放建议再完整验收一次 |
 | P1 | 无 HTTPS / 用户体系 | 认证默认关闭；开启后单 token + 局域网 HTTP，只用于可信网络 |
 | P1 | VLC 按钮仅本机 | 从 B 电脑网页调用会被拒绝；B 电脑需自己打开 VLC |
 | P1 | 输出仅 UDP | RTMP/SRT/RTSP/HLS 尚未接入，见协议扩展规划 |
@@ -537,10 +589,9 @@ A 电脑 `--listen 0.0.0.0`，B 电脑：
 
 ### 9.2 M4：采集/屏幕捕获
 
-- 多目的地 + TS 录制 + H.264/AAC 转码已完成
-- 剩余：采集卡、屏幕捕获输入
-- 复用现有转码管线（采集设备通常输出未压缩/MJPEG，必须编码）
-- 录制切片/清理、多目的地独立网卡
+- 多目的地 + TS 录制 + H.264/AAC + 屏幕捕获 + DirectShow 采集卡 + CPU/GPU 编码已完成
+- 剩余：录制切片/清理、多目的地独立网卡
+- 采集卡已用 USB 摄像头 C170 + 麦克风验证；专业 PCIe 采集卡仍需实机测试
 
 ### 9.3 协议扩展（M5）
 
@@ -582,8 +633,9 @@ RTMP/RTMPS → SRT/RTP → RTSP → HLS/录制。前提是先把 UDP 发送层�
 
 项目状态：
 
-- [x] M1/M2/M3 + M4 第一批代码已提交
-- [ ] 跨机验收完成
+- [x] M1/M2/M3 + M4 前两批代码已提交
+- [x] B 电脑跨机收流已实测
+- [ ] 跨机浏览器/GUI 完整流程验收
 - [ ] `build/` 是测试产物，随时可删
 - [ ] 工具链在项目外，换机器需重跑 `setup-toolchain.ps1`
 
@@ -596,7 +648,7 @@ RTMP/RTMPS → SRT/RTP → RTSP → HLS/录制。前提是先把 UDP 发送层�
 | 远程 | `git@github.com:jiexu-bit/McastPilot.git` |
 | 分支 | `main` |
 | 已有 tag | `v0.1.0-m1`、`v0.3.0-m3` |
-| 当前版本 | `0.3.0-m3`（M4 第一批已包含） |
+| 当前版本 | `0.4.0-m4`（屏幕捕获 + CPU/GPU 编码已包含） |
 | 许可证 | MIT |
 
 约定：

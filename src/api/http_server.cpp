@@ -6,11 +6,16 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <vector>
 
 #include <httplib.h>
+
+extern "C" {
+#include <libavdevice/avdevice.h>
+}
 
 #ifdef _WIN32
 #include <shellapi.h>
@@ -31,7 +36,7 @@ struct ApiServer::WsClient {
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0-m3";
+constexpr const char* kVersion = "0.4.0-m4";
 
 std::string DumpJson(const nlohmann::json& json) {
     return json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -504,6 +509,53 @@ void ApiServer::SetupRoutes() {
                      nlohmann::json nics = nlohmann::json::array();
                      for (const auto& nic : net::EnumerateNics()) nics.push_back(NicJson(nic));
                      SetJson(res, {{"nics", nics}});
+                 });
+
+    server_->Get("/api/v1/devices",
+                 [](const httplib::Request&, httplib::Response& res) {
+                     nlohmann::json video = nlohmann::json::array();
+                     nlohmann::json audio = nlohmann::json::array();
+                     std::string err;
+                     AVDeviceInfoList* list = nullptr;
+                     avdevice_register_all();
+                     const AVInputFormat* format = av_find_input_format("dshow");
+                     if (!format) {
+                         err = "capture devices are unavailable (FFmpeg dshow not built)";
+                     } else {
+                         const int count =
+                             avdevice_list_input_sources(format, nullptr, nullptr, &list);
+                         if (count < 0 || !list) {
+                             err = "cannot enumerate capture devices";
+                         } else {
+                             std::set<std::string> seen_video;
+                             std::set<std::string> seen_audio;
+                             for (int i = 0; i < list->nb_devices; ++i) {
+                                 const AVDeviceInfo* device = list->devices[i];
+                                 if (!device || !device->device_name) continue;
+                                 const std::string alt_name =
+                                     device->device_name ? device->device_name : "";
+                                 const std::string description =
+                                     device->device_description ? device->device_description : alt_name;
+                                 const std::string name =
+                                     description.empty() ? alt_name : description;
+                                 for (int k = 0; k < device->nb_media_types; ++k) {
+                                     if (device->media_types[k] == AVMEDIA_TYPE_VIDEO &&
+                                         seen_video.insert(name).second) {
+                                         video.push_back({{"name", name},
+                                                          {"description", description},
+                                                          {"id", alt_name}});
+                                     } else if (device->media_types[k] == AVMEDIA_TYPE_AUDIO &&
+                                                seen_audio.insert(name).second) {
+                                         audio.push_back({{"name", name},
+                                                          {"description", description},
+                                                          {"id", alt_name}});
+                                     }
+                                 }
+                             }
+                         }
+                     }
+                     if (list) avdevice_free_list_devices(&list);
+                     SetJson(res, {{"video", video}, {"audio", audio}, {"error", err}});
                  });
 
     server_->Get("/api/v1/media/roots",

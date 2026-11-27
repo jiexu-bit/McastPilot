@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
+
+#include "common/log.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
@@ -29,12 +33,110 @@ int SampleRateOr(AVCodecContext* decoder, int fallback) {
 
 AVChannelLayout ChannelLayoutOr(const AVChannelLayout& layout, int channels) {
     AVChannelLayout result{};
-    if (layout.nb_channels > 0) {
+    if (layout.nb_channels > 0 && layout.order != AV_CHANNEL_ORDER_UNSPEC) {
         av_channel_layout_copy(&result, &layout);
         return result;
     }
     av_channel_layout_default(&result, channels > 0 ? channels : 2);
     return result;
+}
+
+std::string Lower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+std::vector<std::string> EncoderCandidates(const std::string& preference) {
+    const std::string pref = Lower(preference);
+    if (pref.empty() || pref == "auto" || pref == "gpu") {
+        return {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"};
+    }
+    if (pref == "cpu" || pref == "libx264") return {"libx264"};
+    if (pref == "nvidia" || pref == "nvenc") return {"h264_nvenc", "libx264"};
+    if (pref == "intel" || pref == "qsv") return {"h264_qsv", "libx264"};
+    if (pref == "amd" || pref == "amf") return {"h264_amf", "libx264"};
+    return {preference, "libx264"};
+}
+
+const char* PickPreset(const std::string& preset, const std::string& encoder) {
+    if (encoder == "h264_nvenc") {
+        if (preset == "ultrafast" || preset == "superfast") return "p1";
+        if (preset == "veryfast") return "p3";
+        if (preset == "faster") return "p4";
+        if (preset == "fast") return "p5";
+        if (preset == "medium") return "p6";
+        return "p7";
+    }
+    if (encoder == "h264_amf") {
+        if (preset == "ultrafast" || preset == "superfast" || preset == "veryfast") {
+            return "speed";
+        }
+        if (preset == "slow" || preset == "slower") return "quality";
+        return "balanced";
+    }
+    return preset.c_str();
+}
+
+AVPixelFormat PickPixelFormat(const AVCodec* codec) {
+    if (!codec) return AV_PIX_FMT_YUV420P;
+    const void* configs = nullptr;
+    if (avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0,
+                                     &configs, nullptr) < 0 ||
+        !configs) {
+        return AV_PIX_FMT_YUV420P;
+    }
+    const auto* formats = static_cast<const AVPixelFormat*>(configs);
+    for (int i = 0; formats[i] != AV_PIX_FMT_NONE; ++i) {
+        if (formats[i] == AV_PIX_FMT_YUV420P) return AV_PIX_FMT_YUV420P;
+    }
+    for (int i = 0; formats[i] != AV_PIX_FMT_NONE; ++i) {
+        if (formats[i] == AV_PIX_FMT_NV12) return AV_PIX_FMT_NV12;
+    }
+    return formats[0] == AV_PIX_FMT_NONE ? AV_PIX_FMT_YUV420P : formats[0];
+}
+
+void ApplyEncoderOptions(AVCodecContext* enc, const std::string& encoder,
+                         const TranscodeSettings& settings) {
+    const bool vbr = Lower(settings.rate_control) == "vbr";
+    if (encoder == "libx264") {
+        av_opt_set(enc->priv_data, "preset", settings.preset.c_str(), 0);
+        av_opt_set(enc->priv_data, "tune", "zerolatency", 0);
+        if (vbr) {
+            const std::string crf = std::to_string(settings.quality);
+            av_opt_set(enc->priv_data, "crf", crf.c_str(), 0);
+        }
+        return;
+    }
+    if (encoder == "h264_nvenc") {
+        av_opt_set(enc->priv_data, "preset", PickPreset(settings.preset, encoder), 0);
+        av_opt_set(enc->priv_data, "tune", "ull", 0);
+        av_opt_set(enc->priv_data, "rc", vbr ? "vbr" : "cbr", 0);
+        if (vbr) {
+            const std::string cq = std::to_string(settings.quality);
+            av_opt_set(enc->priv_data, "cq", cq.c_str(), 0);
+        }
+        return;
+    }
+    if (encoder == "h264_qsv") {
+        av_opt_set(enc->priv_data, "preset", PickPreset(settings.preset, encoder), 0);
+        av_opt_set(enc->priv_data, "async_depth", "1", 0);
+        av_opt_set(enc->priv_data, "low_delay_brc", "1", 0);
+        if (vbr) {
+            av_opt_set_int(enc->priv_data, "global_quality", settings.quality, 0);
+        }
+        return;
+    }
+    if (encoder == "h264_amf") {
+        av_opt_set(enc->priv_data, "preset", PickPreset(settings.preset, encoder), 0);
+        // "ultralowlatency"/"lowlatency" disable periodic IDRs on AMF; a
+        // receiver joining later then sees only the first frame. Keep
+        // low-latency high quality, which still emits normal GOP keyframes.
+        av_opt_set(enc->priv_data, "usage", "lowlatency_high_quality", 0);
+        av_opt_set(enc->priv_data, "rc", vbr ? "qvbr" : "cbr", 0);
+        const std::string quality = std::to_string(settings.quality);
+        if (vbr) av_opt_set(enc->priv_data, "qvbr_quality_level", quality.c_str(), 0);
+    }
 }
 
 }  // namespace
@@ -118,42 +220,59 @@ bool Transcoder::Configure(AVFormatContext* input, const std::vector<int>& input
 }
 
 bool Transcoder::InitVideo(State& state, std::string& err) {
-    const AVCodec* codec = avcodec_find_encoder_by_name("libx264");
-    if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_H264);
-    if (!codec) {
-        err = "H.264 encoder (libx264) is unavailable";
-        return false;
-    }
-
     AVRational fps = state.input_stream->avg_frame_rate;
     if (fps.num <= 0 || fps.den <= 0) fps = state.decoder->framerate;
     if (fps.num <= 0 || fps.den <= 0) fps = AVRational{25, 1};
 
-    state.encoder = avcodec_alloc_context3(codec);
-    if (!state.encoder) {
-        err = "cannot allocate H.264 encoder";
-        return false;
-    }
-    AVCodecContext* enc = state.encoder;
-    enc->width = state.decoder->width;
-    enc->height = state.decoder->height;
-    enc->pix_fmt = AV_PIX_FMT_YUV420P;
-    enc->time_base = AVRational{1, 90000};
-    enc->framerate = fps;
-    enc->bit_rate = settings_.video_bitrate;
-    const int fps_integer = std::max(1, static_cast<int>(av_q2d(fps) + 0.5));
-    enc->gop_size = settings_.gop > 0 ? settings_.gop : fps_integer * 2;
-    enc->max_b_frames = 0;
-    enc->thread_count = 0;
-    enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    av_opt_set(enc->priv_data, "preset", settings_.preset.c_str(), 0);
-    av_opt_set(enc->priv_data, "tune", "zerolatency", 0);
+    AVCodecContext* enc = nullptr;
+    std::string selected;
+    std::string last_error;
+    for (const std::string& name : EncoderCandidates(settings_.video_encoder)) {
+        const AVCodec* codec = avcodec_find_encoder_by_name(name.c_str());
+        if (!codec) {
+            last_error = name + ": encoder not found";
+            continue;
+        }
+        AVCodecContext* candidate = avcodec_alloc_context3(codec);
+        if (!candidate) {
+            last_error = name + ": cannot allocate context";
+            continue;
+        }
+        candidate->width = settings_.video_width > 0 ? settings_.video_width
+                                                      : state.decoder->width;
+        candidate->height = settings_.video_height > 0 ? settings_.video_height
+                                                        : state.decoder->height;
+        candidate->pix_fmt = PickPixelFormat(codec);
+        candidate->time_base = AVRational{1, 90000};
+        candidate->framerate = fps;
+        candidate->bit_rate = settings_.video_bitrate;
+        const int fps_integer = std::max(1, static_cast<int>(av_q2d(fps) + 0.5));
+        candidate->gop_size = settings_.gop > 0 ? settings_.gop : fps_integer * 2;
+        candidate->max_b_frames = 0;
+        candidate->thread_count = 0;
+        candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        ApplyEncoderOptions(candidate, name, settings_);
 
-    int ret = avcodec_open2(enc, codec, nullptr);
-    if (ret < 0) {
-        err = "cannot open H.264 encoder: " + AvError(ret);
+        int ret = avcodec_open2(candidate, codec, nullptr);
+        if (ret < 0) {
+            last_error = name + ": " + AvError(ret);
+            avcodec_free_context(&candidate);
+            LOG_WARN("video encoder %s unavailable: %s", name.c_str(),
+                     AvError(ret).c_str());
+            continue;
+        }
+        enc = candidate;
+        selected = name;
+        break;
+    }
+    if (!enc) {
+        err = "no usable H.264 encoder";
+        if (!last_error.empty()) err += " (" + last_error + ")";
         return false;
     }
+
+    state.encoder = enc;
+    selected_video_encoder_ = selected;
 
     AVStream* output = avformat_new_stream(output_, nullptr);
     if (!output) {
@@ -162,7 +281,7 @@ bool Transcoder::InitVideo(State& state, std::string& err) {
     }
     output->time_base = enc->time_base;
     output->avg_frame_rate = fps;
-    ret = avcodec_parameters_from_context(output->codecpar, enc);
+    int ret = avcodec_parameters_from_context(output->codecpar, enc);
     if (ret < 0) {
         err = "cannot copy H.264 parameters: " + AvError(ret);
         return false;
@@ -192,6 +311,10 @@ bool Transcoder::InitVideo(State& state, std::string& err) {
         return false;
     }
     state.audio = false;
+    state.frame_duration =
+        std::max<int64_t>(1, static_cast<int64_t>(90000.0 / av_q2d(fps) + 0.5));
+    state.last_pts = -state.frame_duration;
+    state.next_pts = 0;
     return true;
 }
 
@@ -255,6 +378,13 @@ bool Transcoder::InitAudio(State& state, std::string& err) {
         err = "cannot initialize audio resampler: " + AvError(ret);
         return false;
     }
+    const int fifo_size = enc->frame_size > 0 ? enc->frame_size : 1024;
+    state.audio_fifo = av_audio_fifo_alloc(enc->sample_fmt, enc->ch_layout.nb_channels,
+                                           fifo_size);
+    if (!state.audio_fifo) {
+        err = "cannot allocate audio fifo";
+        return false;
+    }
     state.audio = true;
     return true;
 }
@@ -291,17 +421,21 @@ bool Transcoder::DrainDecoder(State& state, const PacketSink& sink, std::string&
 bool Transcoder::EncodeFrame(State& state, AVFrame* frame, const PacketSink& sink,
                              std::string& err) {
     if (!state.audio) {
-        const int64_t timestamp = frame->best_effort_timestamp != AV_NOPTS_VALUE
-                                      ? frame->best_effort_timestamp
-                                      : frame->pts;
         int64_t out_pts = state.next_pts;
-        if (timestamp != AV_NOPTS_VALUE) {
-            out_pts = av_rescale_q(timestamp, state.decoder->pkt_timebase,
-                                   state.encoder->time_base);
+        if (!settings_.force_cfr) {
+            const int64_t timestamp = frame->best_effort_timestamp != AV_NOPTS_VALUE
+                                          ? frame->best_effort_timestamp
+                                          : frame->pts;
+            if (timestamp != AV_NOPTS_VALUE) {
+                out_pts = av_rescale_q(timestamp, state.decoder->pkt_timebase,
+                                       state.encoder->time_base);
+            }
+            if (out_pts <= state.last_pts) {
+                out_pts = state.last_pts + state.frame_duration;
+            }
         }
-        if (out_pts <= state.last_pts) out_pts = state.last_pts + 1;
         state.last_pts = out_pts;
-        state.next_pts = out_pts + 1;
+        state.next_pts = out_pts + state.frame_duration;
 
         if (av_frame_make_writable(state.converted) < 0) {
             err = "cannot make video frame writable";
@@ -310,7 +444,7 @@ bool Transcoder::EncodeFrame(State& state, AVFrame* frame, const PacketSink& sin
         sws_scale(state.sws, frame->data, frame->linesize, 0, state.decoder->height,
                   state.converted->data, state.converted->linesize);
         state.converted->pts = out_pts;
-        state.converted->duration = 1;
+        state.converted->duration = state.frame_duration;
         return SendFrame(state, state.converted, sink, err);
     }
 
@@ -342,21 +476,50 @@ bool Transcoder::EncodeFrame(State& state, AVFrame* frame, const PacketSink& sin
     converted->nb_samples = samples;
     converted->duration = samples;
 
-    const int64_t timestamp = frame->best_effort_timestamp != AV_NOPTS_VALUE
-                                  ? frame->best_effort_timestamp
-                                  : frame->pts;
-    int64_t out_pts = state.next_pts;
-    if (timestamp != AV_NOPTS_VALUE) {
-        out_pts = av_rescale_q(timestamp, state.decoder->pkt_timebase,
-                               state.encoder->time_base);
+    if (!state.audio_fifo ||
+        av_audio_fifo_write(state.audio_fifo, (void**)converted->extended_data, samples) <
+            samples) {
+        av_frame_free(&converted);
+        err = "cannot buffer audio samples";
+        return false;
     }
-    if (out_pts < state.next_pts) out_pts = state.next_pts;
-    converted->pts = out_pts;
-    state.next_pts = out_pts + samples;
-
-    const bool ok = SendFrame(state, converted, sink, err);
     av_frame_free(&converted);
-    return ok;
+
+    // AAC (and most audio encoders) require exactly frame_size samples per
+    // frame. Capture devices often deliver 0.5-1 s chunks, so split them via
+    // the FIFO instead of passing one oversized frame to the encoder.
+    const int frame_size = std::max(1, state.encoder->frame_size);
+    while (av_audio_fifo_size(state.audio_fifo) >= frame_size) {
+        AVFrame* output = av_frame_alloc();
+        if (!output) {
+            err = "cannot allocate audio output frame";
+            return false;
+        }
+        output->format = state.encoder->sample_fmt;
+        output->sample_rate = state.encoder->sample_rate;
+        av_channel_layout_copy(&output->ch_layout, &state.encoder->ch_layout);
+        output->nb_samples = frame_size;
+        ret = av_frame_get_buffer(output, 0);
+        if (ret < 0) {
+            av_frame_free(&output);
+            err = "cannot allocate audio output buffer: " + AvError(ret);
+            return false;
+        }
+        const int read =
+            av_audio_fifo_read(state.audio_fifo, (void**)output->extended_data, frame_size);
+        if (read < frame_size) {
+            av_frame_free(&output);
+            err = "cannot read audio fifo";
+            return false;
+        }
+        output->pts = state.next_pts;
+        output->duration = frame_size;
+        state.next_pts += frame_size;
+        const bool ok = SendFrame(state, output, sink, err);
+        av_frame_free(&output);
+        if (!ok) return false;
+    }
+    return true;
 }
 
 bool Transcoder::SendFrame(State& state, AVFrame* frame, const PacketSink& sink,
@@ -418,6 +581,7 @@ void Transcoder::Close() {
         if (state->encoder) avcodec_free_context(&state->encoder);
         if (state->sws) sws_freeContext(state->sws);
         if (state->swr) swr_free(&state->swr);
+        if (state->audio_fifo) av_audio_fifo_free(state->audio_fifo);
         if (state->decoded) av_frame_free(&state->decoded);
         if (state->converted) av_frame_free(&state->converted);
         if (state->packet) av_packet_free(&state->packet);
@@ -426,6 +590,7 @@ void Transcoder::Close() {
     states_.clear();
     by_input_.clear();
     output_ = nullptr;
+    selected_video_encoder_.clear();
 }
 
 }  // namespace mcast

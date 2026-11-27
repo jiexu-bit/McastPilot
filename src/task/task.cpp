@@ -20,6 +20,12 @@ std::string Trim(std::string text) {
     return text;
 }
 
+std::string ToLower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
 bool IsMulticastAddress(const std::string& group) {
     size_t pos = group.find('.');
     if (pos == std::string::npos) return false;
@@ -66,7 +72,35 @@ std::string NewTaskId() {
 
 bool ValidateTaskSpec(TaskSpec& spec, std::string& err) {
     spec.name = Trim(spec.name);
-    if (spec.name.empty()) spec.name = DefaultName(spec.input);
+    spec.source_type = ToLower(Trim(spec.source_type));
+    if (spec.source_type.empty()) {
+        spec.source_type = IsNetworkUrl(spec.input) ? "url" : "file";
+    }
+    if (spec.source_type != "file" && spec.source_type != "url" &&
+        spec.source_type != "screen" && spec.source_type != "capture") {
+        err = "source type must be 'file', 'url', 'screen' or 'capture'";
+        return false;
+    }
+    if (spec.source_type == "screen") {
+        spec.input = "desktop";
+        spec.loop = false;
+        spec.realtime = true;
+        spec.speed = 1.0;
+    } else if (spec.source_type == "capture") {
+        spec.input = "dshow";
+        spec.loop = false;
+        spec.realtime = true;
+        spec.speed = 1.0;
+    }
+    if (spec.name.empty()) {
+        if (spec.source_type == "screen") {
+            spec.name = "屏幕捕获";
+        } else if (spec.source_type == "capture") {
+            spec.name = "采集卡";
+        } else {
+            spec.name = DefaultName(spec.input);
+        }
+    }
     if (spec.name.size() > 200) {
         err = "name is too long";
         return false;
@@ -83,21 +117,67 @@ bool ValidateTaskSpec(TaskSpec& spec, std::string& err) {
             }
         }
     }
-    if (spec.input.empty()) {
-        err = "input is required";
-        return false;
-    }
-    if (spec.input.size() > 4096) {
-        err = "input is too long";
-        return false;
-    }
-    if (spec.input.find("://") != std::string::npos) {
-        if (!IsNetworkUrl(spec.input)) {
-            err = "unsupported input URL scheme";
+    if (spec.source_type == "screen") {
+        if (spec.screen_fps < 1 || spec.screen_fps > 120) {
+            err = "screen fps must be 1-120";
+            return false;
+        }
+        if (spec.screen_x < 0 || spec.screen_y < 0 ||
+            spec.screen_width < 0 || spec.screen_height < 0 ||
+            spec.screen_width > 16384 || spec.screen_height > 16384) {
+            err = "invalid screen region";
+            return false;
+        }
+        if ((spec.screen_width == 0) != (spec.screen_height == 0)) {
+            err = "screen width and height must both be zero or both positive";
+            return false;
+        }
+    } else if (spec.source_type == "capture") {
+        spec.capture_video = Trim(spec.capture_video);
+        spec.capture_audio = Trim(spec.capture_audio);
+        if (spec.capture_video.empty() && spec.capture_audio.empty()) {
+            err = "capture video or audio device is required";
+            return false;
+        }
+        if (spec.capture_fps < 1 || spec.capture_fps > 120) {
+            err = "capture fps must be 1-120";
+            return false;
+        }
+        if (spec.capture_width < 0 || spec.capture_height < 0 ||
+            spec.capture_width > 16384 || spec.capture_height > 16384 ||
+            (spec.capture_width == 0) != (spec.capture_height == 0)) {
+            err = "invalid capture resolution";
+            return false;
+        }
+        if (spec.capture_rtbufsize_mb < 8 || spec.capture_rtbufsize_mb > 1024) {
+            err = "capture rtbufsize must be 8-1024 MB";
             return false;
         }
     } else {
-        spec.input = NormalizePath(spec.input);
+        if (spec.input.empty()) {
+            err = "input is required";
+            return false;
+        }
+        if (spec.input.size() > 4096) {
+            err = "input is too long";
+            return false;
+        }
+        if (spec.input.find("://") != std::string::npos) {
+            if (!IsNetworkUrl(spec.input)) {
+                err = "unsupported input URL scheme";
+                return false;
+            }
+        } else {
+            spec.input = NormalizePath(spec.input);
+        }
+        if (spec.source_type == "url" && !IsNetworkUrl(spec.input)) {
+            err = "url source requires a network URL";
+            return false;
+        }
+        if (spec.source_type == "file" && IsNetworkUrl(spec.input)) {
+            err = "file source requires a local path";
+            return false;
+        }
     }
     if (spec.group.empty()) {
         err = "group is required";
@@ -167,8 +247,28 @@ bool ValidateTaskSpec(TaskSpec& spec, std::string& err) {
         err = "encode mode must be 'copy' or 'transcode'";
         return false;
     }
-    if (spec.video_bitrate < 100000 || spec.video_bitrate > 50000000) {
-        err = "video bitrate must be 100000-50000000";
+    if (spec.source_type == "screen" || spec.source_type == "capture") {
+        spec.encode_mode = "transcode";
+    }
+    if (spec.video_bitrate < 100000 || spec.video_bitrate > 200000000) {
+        err = "video bitrate must be 100000-200000000";
+        return false;
+    }
+    if (spec.video_width < 0 || spec.video_height < 0 ||
+        spec.video_width > 8192 || spec.video_height > 8192 ||
+        (spec.video_width == 0) != (spec.video_height == 0) ||
+        (spec.video_width > 0 && (spec.video_width < 16 || spec.video_height < 16))) {
+        err = "video width/height must both be zero or both 16-8192";
+        return false;
+    }
+    spec.rate_control = ToLower(Trim(spec.rate_control));
+    if (spec.rate_control.empty()) spec.rate_control = "cbr";
+    if (spec.rate_control != "cbr" && spec.rate_control != "vbr") {
+        err = "rate control must be 'cbr' or 'vbr'";
+        return false;
+    }
+    if (spec.quality < 1 || spec.quality > 51) {
+        err = "quality must be 1-51";
         return false;
     }
     if (spec.audio_bitrate < 32000 || spec.audio_bitrate > 512000) {
@@ -190,6 +290,15 @@ bool ValidateTaskSpec(TaskSpec& spec, std::string& err) {
         err = "gop must be 0-600";
         return false;
     }
+    spec.video_encoder = ToLower(Trim(spec.video_encoder));
+    if (spec.video_encoder.empty()) spec.video_encoder = "auto";
+    static const std::set<std::string> kEncoders = {
+        "auto", "cpu", "libx264", "nvidia", "nvenc", "intel", "qsv", "amd", "amf",
+    };
+    if (kEncoders.count(spec.video_encoder) == 0) {
+        err = "unsupported video encoder: " + spec.video_encoder;
+        return false;
+    }
     return true;
 }
 
@@ -201,11 +310,35 @@ nlohmann::json TaskSpecToJson(const TaskSpec& spec) {
     nlohmann::json json;
     json["id"] = spec.id;
     json["name"] = spec.name;
+    std::string source_type = spec.source_type;
+    if (source_type.empty()) {
+        source_type = IsNetworkUrl(spec.input) ? "url" : "file";
+    }
     json["source"] = {
-        {"type", IsNetworkUrl(spec.input) ? "url" : "file"},
-        {"uri", spec.input},
-        {"loop", spec.loop},
+        {"type", source_type},
+        {"uri", source_type == "screen" ? "desktop"
+                 : (source_type == "capture" ? "dshow" : spec.input)},
+        {"loop", source_type == "screen" || source_type == "capture" ? false : spec.loop},
     };
+    if (source_type == "screen") {
+        json["source"]["screen"] = {
+            {"fps", spec.screen_fps},
+            {"x", spec.screen_x},
+            {"y", spec.screen_y},
+            {"width", spec.screen_width},
+            {"height", spec.screen_height},
+            {"draw_mouse", spec.screen_draw_mouse},
+        };
+    } else if (source_type == "capture") {
+        json["source"]["capture"] = {
+            {"video", spec.capture_video},
+            {"audio", spec.capture_audio},
+            {"fps", spec.capture_fps},
+            {"width", spec.capture_width},
+            {"height", spec.capture_height},
+            {"rtbufsize_mb", spec.capture_rtbufsize_mb},
+        };
+    }
     json["output"] = {
         {"protocol", TaskProtocol(spec.group)},
         {"group", spec.group},
@@ -230,8 +363,13 @@ nlohmann::json TaskSpecToJson(const TaskSpec& spec) {
         {"mode", spec.encode_mode},
         {"video_bitrate", spec.video_bitrate},
         {"audio_bitrate", spec.audio_bitrate},
+        {"width", spec.video_width},
+        {"height", spec.video_height},
+        {"rate_control", spec.rate_control},
+        {"quality", spec.quality},
         {"preset", spec.preset},
         {"gop", spec.gop},
+        {"video_encoder", spec.video_encoder},
     };
     json["restart"] = {
         {"auto", spec.auto_restart},
@@ -258,8 +396,27 @@ bool TaskSpecFromJson(const nlohmann::json& json, TaskSpec& spec, std::string& e
         int raw_port = 5000;
         if (json.contains("source") && json["source"].is_object()) {
             const auto& source = json["source"];
+            spec.source_type = source.value("type", std::string{});
             spec.input = source.value("uri", std::string{});
             spec.loop = source.value("loop", false);
+            if (source.contains("screen") && source["screen"].is_object()) {
+                const auto& screen = source["screen"];
+                spec.screen_fps = screen.value("fps", 30);
+                spec.screen_x = screen.value("x", 0);
+                spec.screen_y = screen.value("y", 0);
+                spec.screen_width = screen.value("width", 0);
+                spec.screen_height = screen.value("height", 0);
+                spec.screen_draw_mouse = screen.value("draw_mouse", true);
+            }
+            if (source.contains("capture") && source["capture"].is_object()) {
+                const auto& capture = source["capture"];
+                spec.capture_video = capture.value("video", std::string{});
+                spec.capture_audio = capture.value("audio", std::string{});
+                spec.capture_fps = capture.value("fps", 30);
+                spec.capture_width = capture.value("width", 0);
+                spec.capture_height = capture.value("height", 0);
+                spec.capture_rtbufsize_mb = capture.value("rtbufsize_mb", 32);
+            }
         } else {
             spec.input = json.value("input", std::string{});
             spec.loop = json.value("loop", false);
@@ -318,8 +475,13 @@ bool TaskSpecFromJson(const nlohmann::json& json, TaskSpec& spec, std::string& e
             spec.encode_mode = encode.value("mode", "copy");
             spec.video_bitrate = encode.value("video_bitrate", 4000000);
             spec.audio_bitrate = encode.value("audio_bitrate", 128000);
+            spec.video_width = encode.value("width", 0);
+            spec.video_height = encode.value("height", 0);
+            spec.rate_control = encode.value("rate_control", "cbr");
+            spec.quality = encode.value("quality", 23);
             spec.preset = encode.value("preset", "veryfast");
             spec.gop = encode.value("gop", 0);
+            spec.video_encoder = encode.value("video_encoder", "auto");
         }
 
         if (json.contains("restart") && json["restart"].is_object()) {

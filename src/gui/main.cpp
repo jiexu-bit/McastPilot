@@ -1,14 +1,17 @@
 #include <QApplication>
 #include <QFont>
+#include <QIcon>
 #include <QStyleFactory>
 
 #include "gui/main_window.h"
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setApplicationName("McastPilot");
-    QApplication::setApplicationVersion("0.3.0-m3");
+    QApplication::setApplicationVersion("0.4.0-m4");
     QApplication::setOrganizationName("McastPilot");
+    QApplication::setWindowIcon(QIcon(":/mcastpilot.png"));
 
     app.setStyle(QStyleFactory::create("Fusion"));
     QFont font("Microsoft YaHei UI", 9);

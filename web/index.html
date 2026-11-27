@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>McastPilot 控制台</title>
+  <link rel="icon" type="image/png" href="mcastpilot.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo">M</div>
+      <img class="logo" src="mcastpilot.png" alt="">
       <div>
         <h1>McastPilot</h1>
         <p>组播推流控制台</p>
@@ -19,6 +20,7 @@
       <span id="connDot" class="dot"></span>
       <span id="connText">正在连接</span>
       <span id="healthText" class="muted"></span>
+      <span id="localIp" class="muted"></span>
     </div>
     <div class="top-actions">
       <button id="btnMonitor" class="ghost" type="button">监测</button>
@@ -67,7 +69,7 @@
       <div class="panel-head">
         <div>
           <h3 id="taskModalTitle">新建任务</h3>
-          <p class="muted">源文件按 copy 模式封装为 MPEG-TS，不转码。</p>
+          <p class="muted">本地文件/网络流可选 copy 或转码；屏幕捕获会自动转码为 H.264。</p>
         </div>
         <button class="icon-btn" data-close="taskModal" type="button" aria-label="关闭">×</button>
       </div>
@@ -78,16 +80,79 @@
             <input id="fName" type="text" placeholder="例如：CCTV-1 测试流" autocomplete="off">
           </label>
           <label class="field full">
-            <span>输入（本地文件路径或网络 URL）</span>
+            <span>输入类型</span>
+            <select id="fSourceType">
+              <option value="file">本地文件</option>
+              <option value="url">网络 URL</option>
+              <option value="screen">屏幕捕获（Windows）</option>
+              <option value="capture">采集卡 / 摄像头（DirectShow）</option>
+            </select>
+          </label>
+          <label class="field full file-url-only">
+            <span id="fInputLabel">输入（本地文件路径或网络 URL）</span>
             <div class="input-row">
               <input id="fInput" type="text" placeholder="D:\Videos\demo.ts 或 rtsp://10.0.0.5/live" autocomplete="off" required>
               <button id="btnBrowse" class="ghost" type="button">浏览</button>
               <button id="btnProbe" class="ghost" type="button">探测</button>
             </div>
           </label>
-          <div class="field full">
+          <div class="field full file-url-only">
             <div id="probeResult" class="probe-result muted">尚未探测</div>
           </div>
+          <label class="field screen-only hidden">
+            <span title="屏幕捕获帧率：越高鼠标越顺，但码率和编码压力越大；1920×1080 建议 15–30。">屏幕帧率</span>
+            <input id="fScreenFps" type="number" value="30" min="1" max="120">
+          </label>
+          <label class="field screen-only hidden">
+            <span>区域 X（0 = 全屏）</span>
+            <input id="fScreenX" type="number" value="0" min="0">
+          </label>
+          <label class="field screen-only hidden">
+            <span>区域 Y</span>
+            <input id="fScreenY" type="number" value="0" min="0">
+          </label>
+          <label class="field screen-only hidden">
+            <span>区域宽（0 = 全屏）</span>
+            <input id="fScreenWidth" type="number" value="0" min="0" max="16384">
+          </label>
+          <label class="field screen-only hidden">
+            <span>区域高</span>
+            <input id="fScreenHeight" type="number" value="0" min="0" max="16384">
+          </label>
+          <label class="check screen-only hidden">
+            <input id="fScreenMouse" type="checkbox" checked>
+            <span>捕获鼠标指针</span>
+          </label>
+          <label class="field capture-only hidden">
+            <span>视频设备</span>
+            <input id="fCaptureVideo" list="captureVideoList" placeholder="例如 Webcam C170" autocomplete="off">
+          </label>
+          <label class="field capture-only hidden">
+            <span>音频设备（可留空）</span>
+            <input id="fCaptureAudio" list="captureAudioList" placeholder="例如 麦克风 (Webcam C170)" autocomplete="off">
+          </label>
+          <label class="field capture-only hidden">
+            <span title="采集卡/摄像头帧率，必须在设备支持范围内；不支持时 dshow 会报 Could not set video options。">采集帧率</span>
+            <input id="fCaptureFps" type="number" value="30" min="1" max="120">
+          </label>
+          <label class="field capture-only hidden">
+            <span>采集宽（0 = 自动）</span>
+            <input id="fCaptureWidth" type="number" value="0" min="0" max="16384">
+          </label>
+          <label class="field capture-only hidden">
+            <span>采集高</span>
+            <input id="fCaptureHeight" type="number" value="0" min="0" max="16384">
+          </label>
+          <label class="field capture-only hidden">
+            <span>采集缓冲 MB</span>
+            <input id="fCaptureRtbuf" type="number" value="32" min="8" max="1024">
+          </label>
+          <label class="field full capture-only hidden">
+            <span>&nbsp;</span>
+            <button id="btnRefreshDevices" class="ghost" type="button">刷新设备列表</button>
+          </label>
+          <datalist id="captureVideoList"></datalist>
+          <datalist id="captureAudioList"></datalist>
           <label class="check">
             <input id="fLoop" type="checkbox" checked>
             <span>文件循环播放</span>
@@ -112,23 +177,23 @@
             </select>
           </label>
           <label class="field">
-            <span>TTL</span>
+            <span title="TTL = 组播跳数限制：数值越大，组播包能经过的路由器越多；同一交换机下通常 16 足够。">TTL</span>
             <input id="fTtl" type="number" value="16" min="1" max="255">
           </label>
           <label class="field">
-            <span>DSCP</span>
+            <span title="DSCP = IP 包的 QoS 优先级标记，0 表示普通；交换机/路由器支持时可用于优先转发。">DSCP</span>
             <input id="fDscp" type="number" value="0" min="0" max="63">
           </label>
           <label class="field">
-            <span>CBR 码率 bps（0 = 自动）</span>
-            <input id="fMuxrate" type="number" value="0" min="0" step="100000">
+            <span title="CBR = 固定码率：发送端始终按设定带宽发流，画面静止时也会补空包；稳定但浪费带宽。VBR 模式下自动关闭。">CBR 码率 Mbps（0 = 自动，VBR 时禁用）</span>
+            <input id="fMuxrate" type="number" value="0" min="0" max="200" step="0.1">
           </label>
           <label class="field">
-            <span>UDP 包大小（188 的倍数）</span>
+            <span title="UDP 包大小：必须是 188 的倍数；1316 = 7 个 MPEG-TS 包，常见且兼容性好。">UDP 包大小（188 的倍数）</span>
             <input id="fPktSize" type="number" value="1316" min="188" max="65507" step="188">
           </label>
           <label class="field">
-            <span>环形缓冲 KB</span>
+            <span title="环形缓冲：吸收网络/编码抖动；越大越抗抖但增加内存和延迟。">环形缓冲 KB</span>
             <input id="fBuffer" type="number" value="4096" min="64" max="262144">
           </label>
           <label class="field">
@@ -157,15 +222,45 @@
             </select>
           </label>
           <label class="field encode-only">
-            <span>视频码率 bps</span>
-            <input id="fVideoBitrate" type="number" value="4000000" min="100000" max="50000000" step="100000">
+            <span title="视频编码器：auto 会尝试 NVENC → QSV → AMF → CPU；硬件不可用时自动回退 CPU。">视频编码器</span>
+            <select id="fVideoEncoder">
+              <option value="auto">自动（GPU 优先，失败回退 CPU）</option>
+              <option value="cpu">CPU — libx264</option>
+              <option value="nvidia">NVIDIA — NVENC</option>
+              <option value="intel">Intel — QSV</option>
+              <option value="amd">AMD — AMF</option>
+            </select>
           </label>
           <label class="field encode-only">
-            <span>音频码率 bps</span>
-            <input id="fAudioBitrate" type="number" value="128000" min="32000" max="512000" step="1000">
+            <span title="视频编码目标/上限码率：CBR 时是目标码率；VBR 时质量优先，此值作为参考上限。">视频码率 Mbps</span>
+            <input id="fVideoBitrate" type="number" value="4" min="0.1" max="200" step="0.1">
           </label>
           <label class="field encode-only">
-            <span>x264 preset</span>
+            <span title="音频编码目标码率：128 kbps 约等于 0.128 Mbps，人声/会议足够。">音频码率 Mbps</span>
+            <input id="fAudioBitrate" type="number" value="0.128" min="0.032" max="0.512" step="0.001">
+          </label>
+          <label class="field encode-only">
+            <span title="输出宽高：0 表示保持源尺寸；把 4K 缩到 1280×720 可显著降低码率和 CPU/GPU 压力。">输出宽（0 = 原始）</span>
+            <input id="fVideoWidth" type="number" value="0" min="0" max="8192">
+          </label>
+          <label class="field encode-only">
+            <span title="输出高：与输出宽一起填写；不要只填其中一个。">输出高</span>
+            <input id="fVideoHeight" type="number" value="0" min="0" max="8192">
+          </label>
+          <label class="field encode-only">
+            <span title="CBR 固定码率更稳定；VBR 质量优先会按画面复杂度分配码率，静态画面更省带宽。">码率控制</span>
+            <select id="fRateControl">
+              <option value="cbr">CBR（固定码率）</option>
+              <option value="vbr">VBR（质量优先）</option>
+            </select>
+          </label>
+          <label class="field encode-only">
+            <span title="VBR 质量值 1–51：数值越小质量越高、码率越大；屏幕录制建议 20–28。">质量值（VBR）</span>
+            <input id="fQuality" type="number" value="23" min="1" max="51">
+          </label>
+          <p class="muted small full">屏幕/采集提示：4K + 100 Mbps 对 Wi‑Fi 压力很大，容易丢包花屏；建议先试 1280×720、15–30fps、2–5 Mbps，VBR 质量 22–26。GOP 越短恢复越快但关键帧更占带宽，0 = 自动约 2 秒。</p>
+          <label class="field encode-only">
+            <span title="preset = 编码速度/压缩率权衡：ultrafast 最快、体积大；slow 压缩更好但更吃 CPU/GPU。">preset</span>
             <select id="fPreset">
               <option value="ultrafast">ultrafast</option>
               <option value="superfast">superfast</option>
@@ -178,7 +273,7 @@
             </select>
           </label>
           <label class="field encode-only">
-            <span>GOP（0 = 自动）</span>
+            <span title="GOP = 关键帧间隔：越短，丢包/后加入的播放器越快恢复，但关键帧更占带宽；0 = 自动（约 2 秒）。">GOP（0 = 自动）</span>
             <input id="fGop" type="number" value="0" min="0" max="600">
           </label>
 
@@ -297,6 +392,10 @@
         <div class="field">
           <span>监听地址 / 端口</span>
           <div id="settingsListen" class="readonly">-</div>
+        </div>
+        <div class="field">
+          <span>本机 IPv4 地址</span>
+          <div id="settingsLocalIps" class="readonly">-</div>
         </div>
         <label class="field">
           <span>媒体库根目录（每行一个）</span>

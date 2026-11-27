@@ -1,20 +1,27 @@
 #include "gui/main_window.h"
 
+#include <QApplication>
 #include <QColor>
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QStringList>
+#include <QSystemTrayIcon>
 #include <QTableWidget>
 #include <QTimer>
 #include <QUrl>
@@ -88,6 +95,7 @@ QString FindVlcExecutable() {
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     api_ = new ApiClient(this);
     buildUi();
+    createTrayIcon();
 
     QSettings settings(QSettings::IniFormat, QSettings::UserScope, "McastPilot",
                        "mcastgui");
@@ -130,11 +138,15 @@ void MainWindow::buildUi() {
     connect_button_ = new QPushButton("连接", connection);
     status_label_ = new QLabel("未连接", connection);
     status_label_->setObjectName("status");
+    local_ip_label_ = new QLabel("本机 IP: —", connection);
+    local_ip_label_->setObjectName("status");
     connection_layout->addWidget(server_caption);
     connection_layout->addWidget(server_url_, 1);
     connection_layout->addWidget(token_caption);
     connection_layout->addWidget(token_);
     connection_layout->addWidget(connect_button_);
+    connection_layout->addSpacing(8);
+    connection_layout->addWidget(local_ip_label_);
     connection_layout->addSpacing(8);
     connection_layout->addWidget(status_label_);
 
@@ -147,6 +159,7 @@ void MainWindow::buildUi() {
 
     auto* toolbar = new QHBoxLayout();
     new_button_ = new QPushButton("新建任务", central);
+    copy_button_ = new QPushButton("复制任务", central);
     edit_button_ = new QPushButton("编辑", central);
     start_button_ = new QPushButton("启动", central);
     stop_button_ = new QPushButton("停止", central);
@@ -156,6 +169,7 @@ void MainWindow::buildUi() {
     vlc_button_ = new QPushButton("VLC", central);
     refresh_button_ = new QPushButton("刷新", central);
     toolbar->addWidget(new_button_);
+    toolbar->addWidget(copy_button_);
     toolbar->addWidget(edit_button_);
     toolbar->addWidget(start_button_);
     toolbar->addWidget(stop_button_);
@@ -188,6 +202,7 @@ void MainWindow::buildUi() {
 
     connect(connect_button_, &QPushButton::clicked, this, &MainWindow::manualConnect);
     connect(new_button_, &QPushButton::clicked, this, &MainWindow::newTask);
+    connect(copy_button_, &QPushButton::clicked, this, &MainWindow::copyTask);
     connect(edit_button_, &QPushButton::clicked, this, &MainWindow::editTask);
     connect(start_button_, &QPushButton::clicked, this, &MainWindow::startTask);
     connect(stop_button_, &QPushButton::clicked, this, &MainWindow::stopTask);
@@ -273,20 +288,120 @@ bool MainWindow::startLocalDaemon() {
         "--listen", "0.0.0.0",
         "--port", QString::number(port),
     };
+    qint64 pid = 0;
     if (QFileInfo::exists(script)) {
         QStringList args{
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
             "-File", QDir::toNativeSeparators(script),
         };
         args << daemon_args;
-        return QProcess::startDetached("powershell.exe", args, root_dir.absolutePath());
+        const bool ok = QProcess::startDetached("powershell.exe", args,
+                                                root_dir.absolutePath(), &pid);
+        daemon_pid_ = ok ? pid : 0;
+        return ok;
     }
 
     const QString executable = app_dir.absoluteFilePath("mcastd.exe");
     if (QFileInfo::exists(executable)) {
-        return QProcess::startDetached(executable, daemon_args, app_dir.absolutePath());
+        QProcess process;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("PATH", app_dir.absolutePath() + ";" + env.value("PATH"));
+        process.setProcessEnvironment(env);
+        process.setProgram(executable);
+        process.setArguments(daemon_args);
+        process.setWorkingDirectory(app_dir.absolutePath());
+        const bool ok = process.startDetached(&pid);
+        daemon_pid_ = ok ? pid : 0;
+        return ok;
     }
     return false;
+}
+
+void MainWindow::stopOwnedDaemon() {
+    if (daemon_pid_ <= 0) return;
+    QProcess::execute("taskkill", {"/PID", QString::number(daemon_pid_), "/T", "/F"});
+    daemon_pid_ = 0;
+}
+
+void MainWindow::createTrayIcon() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+
+    QIcon icon = QApplication::windowIcon();
+    if (icon.isNull()) {
+        const QDir app_dir(QCoreApplication::applicationDirPath());
+        const QStringList candidates{
+            app_dir.absoluteFilePath("web/mcastpilot.png"),
+            app_dir.absoluteFilePath("mcastpilot.png"),
+            app_dir.absoluteFilePath("web/mcastpilot.ico"),
+        };
+        for (const QString& path : candidates) {
+            if (!QFileInfo::exists(path)) continue;
+            icon = QIcon(path);
+            if (!icon.isNull()) break;
+        }
+    }
+    if (icon.isNull()) {
+        icon = QApplication::style()->standardIcon(QStyle::SP_ComputerIcon);
+    }
+    tray_menu_ = new QMenu(this);
+    tray_menu_->addAction("显示主窗口", this, &MainWindow::showFromTray);
+    tray_menu_->addAction("隐藏到托盘", this, &MainWindow::hideToTray);
+    tray_menu_->addSeparator();
+    tray_menu_->addAction("退出 McastPilot", this, &MainWindow::quitApp);
+
+    tray_icon_ = new QSystemTrayIcon(icon, this);
+    tray_icon_->setToolTip("McastPilot · 推流控制台");
+    tray_icon_->setContextMenu(tray_menu_);
+    connect(tray_icon_, &QSystemTrayIcon::activated, this,
+            [this](QSystemTrayIcon::ActivationReason reason) {
+                if (reason == QSystemTrayIcon::Trigger ||
+                    reason == QSystemTrayIcon::DoubleClick) {
+                    showFromTray();
+                }
+            });
+    tray_icon_->show();
+}
+
+void MainWindow::showFromTray() {
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::hideToTray() {
+    if (!tray_icon_ || !tray_icon_->isVisible() || tray_icon_->icon().isNull()) return;
+    hide();
+    if (!tray_hint_shown_) {
+        tray_hint_shown_ = true;
+        tray_icon_->showMessage("McastPilot", "程序仍在托盘运行，双击图标恢复。",
+                                QSystemTrayIcon::Information, 3000);
+    }
+}
+
+void MainWindow::quitApp() {
+    quitting_ = true;
+    stopOwnedDaemon();
+    if (tray_icon_) tray_icon_->hide();
+    QApplication::quit();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (quitting_ || !tray_icon_ || tray_icon_->icon().isNull()) {
+        stopOwnedDaemon();
+        event->accept();
+        QMainWindow::closeEvent(event);
+        QApplication::quit();
+        return;
+    }
+    event->ignore();
+    hideToTray();
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    // Keep the taskbar entry on minimize. Hiding here made the app hard to
+    // find if the tray icon was in the Windows overflow area. Closing the
+    // window still hides to tray.
+    QMainWindow::changeEvent(event);
 }
 
 void MainWindow::refreshHealth() {
@@ -309,6 +424,17 @@ void MainWindow::refreshNics() {
             return;
         }
         nics_ = data.value("nics").toArray();
+        QStringList ips;
+        for (const auto& value : nics_) {
+            const QJsonObject nic = value.toObject();
+            if (!nic.value("up").toBool() || nic.value("loopback").toBool()) continue;
+            for (const auto& address : nic.value("ipv4").toArray()) {
+                const QString ip = address.toObject().value("addr").toString();
+                if (!ip.isEmpty() && !ips.contains(ip)) ips << ip;
+            }
+        }
+        local_ip_label_->setText(ips.isEmpty() ? "本机 IP: —" : "本机 IP: " + ips.join(" · "));
+        local_ip_label_->setToolTip(ips.join("\n"));
     });
 }
 
@@ -441,6 +567,7 @@ void MainWindow::updateSelection() {
     start_button_->setEnabled(can_start);
     stop_button_->setEnabled(can_stop);
     edit_button_->setEnabled(can_edit);
+    copy_button_->setEnabled(has && connected_);
     delete_button_->setEnabled(can_edit);
     logs_button_->setEnabled(has);
     vlc_button_->setEnabled(has && state == "running");
@@ -472,6 +599,35 @@ void MainWindow::newTask() {
                [this](bool ok, const QJsonObject&, const QString& error) {
                    if (!ok) {
                        showError("新建任务失败", error);
+                       return;
+                   }
+                   refreshTasks();
+               });
+}
+
+void MainWindow::copyTask() {
+    const QJsonObject task = selectedTask();
+    if (task.isEmpty() || !connected_) return;
+    QString name = task.value("name").toString("任务");
+    int copy_index = 2;
+    const int suffix = name.lastIndexOf(" #");
+    if (suffix > 0) {
+        bool ok = false;
+        const int number = name.mid(suffix + 2).toInt(&ok);
+        if (ok && number > 0) {
+            name = name.left(suffix);
+            copy_index = number + 1;
+        }
+    }
+    QJsonObject body = task;
+    for (const char* key : {"id", "state", "stats", "retries", "last_error"}) {
+        body.remove(key);
+    }
+    body["name"] = QString("%1 #%2").arg(name).arg(copy_index);
+    api_->post("/api/v1/tasks", body,
+               [this](bool ok, const QJsonObject&, const QString& error) {
+                   if (!ok) {
+                       showError("复制任务失败", error);
                        return;
                    }
                    refreshTasks();
@@ -562,6 +718,8 @@ void MainWindow::openVlc() {
     const QJsonObject output = task.value("output").toObject();
     const QString group = output.value("group").toString();
     const int port = output.value("port").toInt();
+    const QString protocol = output.value("protocol").toString();
+    const bool multicast = protocol == "udp-multicast";
     if (group.isEmpty() || port <= 0) {
         showError("VLC", "任务没有有效的 UDP 目的地址。");
         return;
@@ -571,7 +729,9 @@ void MainWindow::openVlc() {
         showError("VLC", "没有找到 vlc.exe，请安装 VLC 或把 VLC 加入 PATH。");
         return;
     }
-    const QString url = QString("udp://@%1:%2").arg(group).arg(port);
+    const QString url = multicast
+                            ? QString("udp://@%1:%2").arg(group).arg(port)
+                            : QString("udp://@:%1").arg(port);
     if (!QProcess::startDetached(vlc, {url})) {
         showError("VLC", "启动 VLC 失败。");
         return;

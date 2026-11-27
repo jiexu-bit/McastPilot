@@ -21,6 +21,19 @@ class Transcoder;
 
 struct PipelineConfig {
     std::string input;          // file path or URL (rtsp://, udp://, ...)
+    std::string source_type = "file";  // file / url / screen
+    int screen_fps = 30;
+    int screen_x = 0;
+    int screen_y = 0;
+    int screen_width = 0;
+    int screen_height = 0;
+    bool screen_draw_mouse = true;
+    std::string capture_video;
+    std::string capture_audio;
+    int capture_fps = 30;
+    int capture_width = 0;
+    int capture_height = 0;
+    int capture_rtbufsize_mb = 32;
     bool loop = false;          // restart at EOF (files)
     bool realtime = true;       // pace input by DTS, like `ffmpeg -re`
     double speed = 1.0;         // 1.0 = realtime
@@ -35,8 +48,14 @@ struct PipelineConfig {
     std::string encode_mode = "copy";
     int video_bitrate = 4000000;
     int audio_bitrate = 128000;
+    int video_width = 0;
+    int video_height = 0;
+    std::string rate_control = "cbr";
+    int quality = 23;
+    bool force_cfr = false;
     std::string preset = "veryfast";
     int gop = 0;
+    std::string video_encoder = "auto";
 };
 
 struct PipelineStats {

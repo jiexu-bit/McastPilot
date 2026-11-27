@@ -190,7 +190,10 @@ bool TaskManager::Create(const nlohmann::json& body, TaskView& view, std::string
         std::lock_guard<std::mutex> lock(mutex_);
         roots = media_roots_;
     }
-    if (!IsAllowedInput(spec.input, roots, err)) return false;
+    if (spec.source_type != "screen" && spec.source_type != "capture" &&
+        !IsAllowedInput(spec.input, roots, err)) {
+        return false;
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -243,7 +246,10 @@ bool TaskManager::Update(const std::string& id, const nlohmann::json& patch, Tas
         TaskSpec updated;
         if (!TaskSpecFromJson(merged, updated, err)) return false;
         updated.id = entry->spec.id;
-        if (!IsAllowedInput(updated.input, media_roots_, err)) return false;
+        if (updated.source_type != "screen" && updated.source_type != "capture" &&
+            !IsAllowedInput(updated.input, media_roots_, err)) {
+            return false;
+        }
 
         TaskSpec previous = entry->spec;
         entry->spec = std::move(updated);
@@ -480,7 +486,8 @@ void TaskManager::TickLocked(std::vector<std::string>& changed) {
 bool TaskManager::StartLocked(Entry& entry, bool manual, std::string& err) {
     entry.restart_pending = false;
 
-    if (!IsAllowedInput(entry.spec.input, media_roots_, err)) {
+    if (entry.spec.source_type != "screen" && entry.spec.source_type != "capture" &&
+        !IsAllowedInput(entry.spec.input, media_roots_, err)) {
         entry.state = "error";
         entry.last_error = err;
         if (manual) entry.retries = 0;
@@ -521,8 +528,24 @@ bool TaskManager::StartLocked(Entry& entry, bool manual, std::string& err) {
 
     PipelineConfig config;
     config.input = entry.spec.input;
+    config.source_type = entry.spec.source_type;
+    config.screen_fps = entry.spec.screen_fps;
+    config.screen_x = entry.spec.screen_x;
+    config.screen_y = entry.spec.screen_y;
+    config.screen_width = entry.spec.screen_width;
+    config.screen_height = entry.spec.screen_height;
+    config.screen_draw_mouse = entry.spec.screen_draw_mouse;
+    config.capture_video = entry.spec.capture_video;
+    config.capture_audio = entry.spec.capture_audio;
+    config.capture_fps = entry.spec.capture_fps;
+    config.capture_width = entry.spec.capture_width;
+    config.capture_height = entry.spec.capture_height;
+    config.capture_rtbufsize_mb = entry.spec.capture_rtbufsize_mb;
     config.loop = entry.spec.loop;
-    config.realtime = entry.spec.realtime;
+    config.realtime = (entry.spec.source_type == "screen" ||
+                       entry.spec.source_type == "capture")
+                          ? false
+                          : entry.spec.realtime;
     config.speed = entry.spec.speed;
     config.muxrate = entry.spec.muxrate;
     config.pkt_size = entry.spec.pkt_size;
@@ -557,8 +580,15 @@ bool TaskManager::StartLocked(Entry& entry, bool manual, std::string& err) {
     config.encode_mode = entry.spec.encode_mode;
     config.video_bitrate = entry.spec.video_bitrate;
     config.audio_bitrate = entry.spec.audio_bitrate;
+    config.video_width = entry.spec.video_width;
+    config.video_height = entry.spec.video_height;
+    config.rate_control = entry.spec.rate_control;
+    config.quality = entry.spec.quality;
+    config.force_cfr = (entry.spec.source_type == "screen" ||
+                        entry.spec.source_type == "capture");
     config.preset = entry.spec.preset;
     config.gop = entry.spec.gop;
+    config.video_encoder = entry.spec.video_encoder;
 
     auto pipeline = std::make_unique<Pipeline>();
     entry.state = "starting";

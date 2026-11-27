@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(McastPilot VERSION 0.3.0 LANGUAGES CXX)
+project(McastPilot VERSION 0.4.0 LANGUAGES CXX)
+if(WIN32)
+    enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +26,7 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavformat
     libavcodec
     libavutil
+    libavdevice
     libswresample
     libswscale
 )
@@ -85,9 +89,24 @@ qt_add_executable(mcastgui
     src/gui/main_window.cpp
     src/gui/task_dialog.cpp
     src/gui/dialogs.cpp
+    src/gui/resources.qrc
 )
 target_include_directories(mcastgui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(mcastgui PRIVATE Qt6::Widgets Qt6::Network)
+
+if(WIN32)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/assets/icon/mcastpilot.ico"
+                   "${CMAKE_CURRENT_BINARY_DIR}/mcastpilot.ico" COPYONLY)
+    set(MCASTPILOT_ICON "${CMAKE_CURRENT_BINARY_DIR}/mcastpilot.ico")
+    configure_file(src/gui/mcastpilot.rc.in
+                   "${CMAKE_CURRENT_BINARY_DIR}/mcastpilot.rc" @ONLY)
+    target_sources(mcastgui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mcastpilot.rc")
+    add_custom_command(TARGET mcastgui POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:mcastgui>"
+            "$<TARGET_FILE_DIR:mcastgui>/McastPilot.exe"
+        COMMENT "Creating McastPilot.exe entry point")
+endif()
 
 if(WIN32)
     set_target_properties(mcastgui PROPERTIES WIN32_EXECUTABLE TRUE)

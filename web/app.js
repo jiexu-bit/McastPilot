@@ -95,6 +95,65 @@
     return /^[a-z][a-z0-9+.-]*:\/\//i.test(String(value || ''));
   }
 
+  function nextCopyName(name) {
+    const text = String(name || '任务').trim();
+    const match = text.match(/^(.*?)(?:\s+#(\d+))?$/);
+    const base = (match && match[1] ? match[1] : text).trim();
+    const index = match && match[2] ? Number(match[2]) + 1 : 2;
+    return `${base} #${index}`;
+  }
+
+  function isMulticastTask(task) {
+    const output = task && task.output ? task.output : {};
+    if (output.protocol === 'udp-multicast') return true;
+    if (output.protocol === 'udp-unicast') return false;
+    const group = String(output.group || '');
+    const first = Number(group.split('.')[0]);
+    return Number.isFinite(first) && first >= 224 && first <= 239;
+  }
+
+  function vlcUrlForTask(task) {
+    const output = task && task.output ? task.output : {};
+    const port = Number(output.port) || 5000;
+    const group = String(output.group || '');
+    return isMulticastTask(task) && group
+      ? `udp://@${group}:${port}`
+      : `udp://@:${port}`;
+  }
+
+  function vlcCommandForTask(task) {
+    const url = vlcUrlForTask(task);
+    const vlc64 = '%ProgramFiles%\\VideoLAN\\VLC\\vlc.exe';
+    const vlc32 = '%ProgramFiles(x86)%\\VideoLAN\\VLC\\vlc.exe';
+    return `if exist "${vlc64}" (start "" "${vlc64}" "${url}") else if exist "${vlc32}" (start "" "${vlc32}" "${url}") else (start "" vlc "${url}")`;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // fall through to execCommand for browsers without clipboard permission
+      }
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  }
+
   function num(id, fallback = 0) {
     const value = Number($(id).value);
     return Number.isFinite(value) ? value : fallback;
@@ -216,7 +275,22 @@
   async function loadNics() {
     const data = await api('/api/v1/nics');
     state.nics = data.nics || [];
+    updateLocalIps();
     populateNicSelect($('fNic').value);
+  }
+
+  function updateLocalIps() {
+    const ips = [];
+    for (const nic of state.nics) {
+      if (!nic.up || nic.loopback) continue;
+      for (const item of nic.ipv4 || []) {
+        if (item && item.addr && !ips.includes(item.addr)) ips.push(item.addr);
+      }
+    }
+    const text = ips.length ? '本机 IP: ' + ips.join(' · ') : '';
+    $('localIp').textContent = text;
+    $('localIp').title = text;
+    $('settingsLocalIps').textContent = ips.length ? ips.join(' · ') : '-';
   }
 
   async function loadRoots() {
@@ -351,10 +425,15 @@
     parts.start = actionButton('启动', 'start', task.id, false);
     parts.vlc = actionButton('VLC', 'vlc', task.id, true);
     parts.vlc.title = '仅在服务器本机（A 电脑）可用';
+    parts.cmd = actionButton('B 命令', 'vlc-cmd', task.id, true);
+    parts.cmd.title = '复制在 B 电脑 CMD 启动 VLC 的命令';
+    parts.copy = actionButton('复制', 'copy', task.id, false);
+    parts.copy.title = '复制任务，名称自动追加 #2/#3';
     parts.logs = actionButton('日志', 'logs', task.id, false);
     parts.edit = actionButton('编辑', 'edit', task.id, false);
     parts.remove = actionButton('删除', 'delete', task.id, false, 'danger');
-    actions.append(parts.start, parts.vlc, parts.logs, parts.edit, parts.remove);
+    actions.append(parts.start, parts.vlc, parts.cmd, parts.copy, parts.logs, parts.edit,
+                   parts.remove);
     actionCell.appendChild(actions);
 
     row.append(nameCell, stateCell, sourceCell, destCell, bitrateCell, bufferCell, sendCell, actionCell);
@@ -386,10 +465,19 @@
     }
 
     const source = task.source || {};
-    const sourceName = isUrl(source.uri) ? source.uri : baseName(source.uri);
+    const sourceName = source.type === 'screen'
+      ? '屏幕捕获'
+      : (source.type === 'capture' ? '采集卡' : (isUrl(source.uri) ? source.uri : baseName(source.uri)));
     parts.source.textContent = sourceName || '—';
     parts.source.title = source.uri || '';
     const sourceMeta = [];
+    if (source.type === 'screen') {
+      const fps = source.screen && Number(source.screen.fps) ? Number(source.screen.fps) : 30;
+      sourceMeta.push(`屏幕 ${fps}fps`);
+    } else if (source.type === 'capture') {
+      const fps = source.capture && Number(source.capture.fps) ? Number(source.capture.fps) : 30;
+      sourceMeta.push(`采集 ${fps}fps`);
+    }
     if (source.loop) sourceMeta.push('循环');
     if (task.realtime === false) sourceMeta.push('不限速');
     if (Number(task.speed) && Number(task.speed) !== 1) sourceMeta.push(task.speed + 'x');
@@ -442,6 +530,9 @@
     parts.start.disabled = canStop ? false : !canStart;
     parts.vlc.dataset.id = task.id;
     parts.vlc.disabled = state !== 'running';
+    parts.cmd.dataset.id = task.id;
+    parts.cmd.disabled = state !== 'running';
+    parts.copy.dataset.id = task.id;
     parts.logs.dataset.id = task.id;
     parts.edit.dataset.id = task.id;
     parts.remove.dataset.id = task.id;
@@ -475,6 +566,29 @@
           method: 'POST',
         });
         toast('已在服务器桌面打开 VLC：' + (data.url || ''), 'ok');
+      } else if (action === 'vlc-cmd') {
+        const command = vlcCommandForTask(task);
+        if (await copyText(command)) {
+          toast('已复制 B 电脑启动命令，粘贴到 CMD 运行即可', 'ok');
+        } else {
+          window.prompt('复制下面命令到 B 电脑 CMD 运行：', command);
+        }
+      } else if (action === 'copy') {
+        const body = {
+          name: nextCopyName(task.name),
+          source: task.source,
+          output: task.output,
+          mux: task.mux,
+          encode: task.encode,
+          restart: task.restart,
+          realtime: task.realtime,
+          speed: task.speed,
+          buffer_kb: task.buffer_kb,
+          record: task.record,
+        };
+        const data = await api('/api/v1/tasks', { method: 'POST', body });
+        if (data.task) applyTask(data.task);
+        toast('任务已复制：' + (data.task ? data.task.name : ''), 'ok');
       } else if (action === 'edit') {
         openTaskModal(task);
       } else if (action === 'delete') {
@@ -487,14 +601,12 @@
     } catch (error) {
       if (action === 'vlc' &&
           String(error.message).includes('only available on the server machine')) {
-        const output = task.output || {};
-        const url = `udp://@${output.group || '<group>'}:${output.port || '<port>'}`;
-        window.prompt(
-          '“VLC”按钮只能在服务器本机（A 电脑）上使用。\n\n' +
-          '请在当前电脑的 VLC 中手动打开下面地址：\n' +
-          '（如果是单播任务，只有目标电脑能收到）',
-          url
-        );
+        const command = vlcCommandForTask(task);
+        if (await copyText(command)) {
+          toast('当前是远程电脑，已复制 B 端启动命令，粘贴到 CMD 运行即可', 'ok');
+        } else {
+          window.prompt('复制下面命令到 B 电脑 CMD 运行：', command);
+        }
         return;
       }
       toast(error.message, 'error');
@@ -515,15 +627,31 @@
     }
 
     populateNicSelect(task && task.output ? task.output.nic : '');
+    const source = task && task.source ? task.source : {};
     $('fName').value = task ? task.name || '' : '';
-    $('fInput').value = task && task.source ? task.source.uri || '' : '';
-    $('fLoop').checked = task && task.source ? !!task.source.loop : true;
+    $('fSourceType').value = source.type || (isUrl(source.uri) ? 'url' : 'file');
+    $('fInput').value = source.uri || '';
+    $('fLoop').checked = source.loop !== undefined ? !!source.loop : true;
+    const screen = source.screen || {};
+    $('fScreenFps').value = screen.fps || 30;
+    $('fScreenX').value = screen.x || 0;
+    $('fScreenY').value = screen.y || 0;
+    $('fScreenWidth').value = screen.width || 0;
+    $('fScreenHeight').value = screen.height || 0;
+    $('fScreenMouse').checked = screen.draw_mouse !== false;
+    const capture = source.capture || {};
+    $('fCaptureVideo').value = capture.video || '';
+    $('fCaptureAudio').value = capture.audio || '';
+    $('fCaptureFps').value = capture.fps || 30;
+    $('fCaptureWidth').value = capture.width || 0;
+    $('fCaptureHeight').value = capture.height || 0;
+    $('fCaptureRtbuf').value = capture.rtbufsize_mb || 32;
     $('fRealtime').checked = task ? task.realtime !== false : true;
     $('fGroup').value = task && task.output ? task.output.group : '239.1.1.1';
     $('fPort').value = task && task.output ? task.output.port : 5000;
     $('fTtl').value = task && task.output ? task.output.ttl : 16;
     $('fDscp').value = task && task.output ? task.output.dscp : 0;
-    $('fMuxrate').value = task && task.mux ? task.mux.muxrate : 0;
+    $('fMuxrate').value = task && task.mux ? (Number(task.mux.muxrate) || 0) / 1e6 : 0;
     $('fPktSize').value = task && task.output ? task.output.pkt_size : 1316;
     $('fBuffer').value = task ? task.buffer_kb || 4096 : 4096;
     $('fSpeed').value = task ? task.speed || 1 : 1;
@@ -534,10 +662,16 @@
     $('fRecord').checked = !!(task && task.record);
     const encode = task && task.encode ? task.encode : {};
     $('fEncodeMode').value = encode.mode || 'copy';
-    $('fVideoBitrate').value = encode.video_bitrate || 4000000;
-    $('fAudioBitrate').value = encode.audio_bitrate || 128000;
+    $('fVideoEncoder').value = encode.video_encoder || 'auto';
+    $('fVideoBitrate').value = (encode.video_bitrate || 4000000) / 1e6;
+    $('fAudioBitrate').value = (encode.audio_bitrate || 128000) / 1e6;
+    $('fVideoWidth').value = encode.width || 0;
+    $('fVideoHeight').value = encode.height || 0;
+    $('fRateControl').value = encode.rate_control || 'cbr';
+    $('fQuality').value = encode.quality || 23;
     $('fPreset').value = encode.preset || 'veryfast';
     $('fGop').value = encode.gop || 0;
+    syncSourceFields();
     syncEncodeFields();
     $('fAutoRestart').checked = task && task.restart ? task.restart.auto !== false : true;
     $('fMaxRetries').value = task && task.restart ? task.restart.max_retries : 10;
@@ -558,11 +692,85 @@
     document.querySelectorAll('.encode-only').forEach((node) => {
       node.classList.toggle('hidden', !transcode);
     });
+    syncRateControl();
+  }
+
+  function syncRateControl() {
+    const vbr = $('fRateControl').value === 'vbr';
+    $('fQuality').disabled = !vbr;
+    $('fMuxrate').disabled = vbr;
+    if (vbr) $('fMuxrate').value = 0;
+  }
+
+  function syncSourceFields() {
+    const sourceType = $('fSourceType').value;
+    const screen = sourceType === 'screen';
+    const capture = sourceType === 'capture';
+    const media = screen || capture;
+    document.querySelectorAll('.file-url-only').forEach((node) => {
+      node.classList.toggle('hidden', media);
+    });
+    document.querySelectorAll('.screen-only').forEach((node) => {
+      node.classList.toggle('hidden', !screen);
+    });
+    document.querySelectorAll('.capture-only').forEach((node) => {
+      node.classList.toggle('hidden', !capture);
+    });
+    $('fInput').disabled = media;
+    $('btnBrowse').disabled = media;
+    $('btnProbe').disabled = media;
+    $('fLoop').disabled = media;
+    $('fRealtime').disabled = media;
+    $('fSpeed').disabled = media;
+    const copyOption = $('fEncodeMode').querySelector('option[value="copy"]');
+    if (copyOption) copyOption.disabled = media;
+    if (media) {
+      $('fLoop').checked = false;
+      $('fRealtime').checked = true;
+      $('fSpeed').value = 1;
+      $('fEncodeMode').value = 'transcode';
+    }
+    if (capture) loadCaptureDevices();
+    syncEncodeFields();
+  }
+
+  const captureDevices = { loaded: false, video: [], audio: [] };
+  function fillDeviceList(id, devices) {
+    const list = $(id);
+    if (!list) return;
+    list.textContent = '';
+    for (const device of devices) {
+      const option = document.createElement('option');
+      option.value = device.name;
+      option.label = device.description || device.name;
+      list.appendChild(option);
+    }
+  }
+  async function loadCaptureDevices(force = false) {
+    if (!force && captureDevices.loaded) return;
+    try {
+      const data = await api('/api/v1/devices');
+      captureDevices.video = Array.isArray(data.video) ? data.video : [];
+      captureDevices.audio = Array.isArray(data.audio) ? data.audio : [];
+      captureDevices.loaded = true;
+      fillDeviceList('captureVideoList', captureDevices.video);
+      fillDeviceList('captureAudioList', captureDevices.audio);
+      if (!$('fCaptureVideo').value && captureDevices.video.length) {
+        $('fCaptureVideo').value = captureDevices.video[0].name;
+      }
+    } catch (error) {
+      captureDevices.loaded = false;
+      if (force) toast(error.message, 'error');
+    }
   }
 
   function collectTaskForm() {
+    const sourceType = $('fSourceType').value;
+    const screen = sourceType === 'screen';
+    const capture = sourceType === 'capture';
+    const media = screen || capture;
     const input = $('fInput').value.trim();
-    if (!input) throw new Error('请填写输入路径或 URL');
+    if (!media && !input) throw new Error('请填写输入路径或 URL');
     const group = $('fGroup').value.trim();
     if (!group) throw new Error('请填写目的地址');
     const port = num('fPort', 0);
@@ -585,12 +793,37 @@
     }
     if (extras.length > 4) throw new Error('最多 4 个额外目的地');
 
+    const source = {
+      type: sourceType,
+      uri: screen ? 'desktop' : (capture ? 'dshow' : input),
+      loop: media ? false : $('fLoop').checked,
+    };
+    if (screen) {
+      source.screen = {
+        fps: num('fScreenFps', 30),
+        x: num('fScreenX', 0),
+        y: num('fScreenY', 0),
+        width: num('fScreenWidth', 0),
+        height: num('fScreenHeight', 0),
+        draw_mouse: $('fScreenMouse').checked,
+      };
+    } else if (capture) {
+      const video = $('fCaptureVideo').value.trim();
+      const audio = $('fCaptureAudio').value.trim();
+      if (!video && !audio) throw new Error('请选择采集视频或音频设备');
+      source.capture = {
+        video,
+        audio,
+        fps: num('fCaptureFps', 30),
+        width: num('fCaptureWidth', 0),
+        height: num('fCaptureHeight', 0),
+        rtbufsize_mb: num('fCaptureRtbuf', 32),
+      };
+    }
+
     return {
       name: $('fName').value.trim(),
-      source: {
-        uri: input,
-        loop: $('fLoop').checked,
-      },
+      source,
       output: {
         group,
         port,
@@ -603,23 +836,28 @@
       },
       mux: {
         format: 'mpegts',
-        muxrate: num('fMuxrate', 0),
+        muxrate: Math.round(num('fMuxrate', 0) * 1e6),
         cbr: true,
       },
       encode: {
-        mode: $('fEncodeMode').value,
-        video_bitrate: num('fVideoBitrate', 4000000),
-        audio_bitrate: num('fAudioBitrate', 128000),
+        mode: media ? 'transcode' : $('fEncodeMode').value,
+        video_bitrate: Math.round(num('fVideoBitrate', 4) * 1e6),
+        audio_bitrate: Math.round(num('fAudioBitrate', 0.128) * 1e6),
+        width: num('fVideoWidth', 0),
+        height: num('fVideoHeight', 0),
+        rate_control: $('fRateControl').value,
+        quality: num('fQuality', 23),
         preset: $('fPreset').value,
         gop: num('fGop', 0),
+        video_encoder: $('fVideoEncoder').value,
       },
       restart: {
         auto: $('fAutoRestart').checked,
         max_retries: num('fMaxRetries', 10),
         backoff_ms: num('fBackoff', 1000),
       },
-      realtime: $('fRealtime').checked,
-      speed: num('fSpeed', 1),
+      realtime: media ? true : $('fRealtime').checked,
+      speed: media ? 1 : num('fSpeed', 1),
       buffer_kb: num('fBuffer', 4096),
       record: $('fRecord').checked,
     };
@@ -777,6 +1015,7 @@
       const data = await api('/api/v1/settings');
       const settings = data.settings || {};
       $('settingsListen').textContent = `${settings.listen || '?'}:${settings.port || '?'}`;
+      updateLocalIps();
       $('sRoots').value = (settings.media_roots || []).join('\n');
       $('sWebEnabled').checked = settings.web_enabled !== false;
       $('sAuthEnabled').checked = settings.auth_enabled === true;
@@ -1076,6 +1315,8 @@
     $('btnSaveSettings').addEventListener('click', saveSettings);
     $('sAuthEnabled').addEventListener('change', syncAuthFields);
     $('fEncodeMode').addEventListener('change', syncEncodeFields);
+    $('fRateControl').addEventListener('change', syncRateControl);
+    $('fSourceType').addEventListener('change', syncSourceFields);
     $('btnSaveTask').addEventListener('click', (event) => {
       if ($('btnSaveTask').disabled) event.preventDefault();
     });
@@ -1083,6 +1324,7 @@
     $('tokenForm').addEventListener('submit', saveToken);
     $('btnBrowse').addEventListener('click', () => openMedia(''));
     $('btnProbe').addEventListener('click', probeInput);
+    $('btnRefreshDevices').addEventListener('click', () => loadCaptureDevices(true));
     $('btnMediaUp').addEventListener('click', () => {
       if (state.mediaParent) loadMedia(state.mediaParent);
     });

@@ -3,3 +3,9 @@
 /.vscode/
 *.log
 *.user
+
+# Course assignment materials: keep local, do not publish
+/docs/course-report/
+
+# Local editor hook log
+/Typora_Hook_Log.txt

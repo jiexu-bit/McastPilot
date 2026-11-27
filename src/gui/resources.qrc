@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="mcastpilot.png">../../assets/icon/mcastpilot-512.png</file>
+  </qresource>
+</RCC>

@@ -6,6 +6,7 @@ Multicast streaming console — turn VLC's click-heavy setup into **one preset, 
 
 > GitHub: <https://github.com/jiexu-bit/McastPilot>
 > Full design: [DESIGN.md](DESIGN.md). Handover notes (Chinese): [HANDOVER.md](HANDOVER.md).
+> License: project source is **GPL-3.0**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing.
 
 - **C++20**, FFmpeg for demux/decode/encode, custom MPEG-TS multicast sender
 - **C/S architecture**: `mcastd` daemon + native web console + Qt6 desktop client
@@ -19,7 +20,7 @@ Multicast streaming console — turn VLC's click-heavy setup into **one preset, 
 | M1 | NIC enumeration + multicast/unicast send + FFmpeg muxing + CLI | Done, local loopback verified |
 | M2 | `mcastd` + REST/WS + web console + receive monitor | Done locally; cross-machine check pending |
 | M3 | Qt6 desktop client | Done, launch/connect/tasks/start-stop/VLC verified locally |
-| M4 | Capture / transcode / record / multi-destination | In progress: multi-destination + TS recording + H.264/AAC transcode done; capture/screen pending |
+| M4 | Capture / transcode / record / multi-destination | In progress: multi-destination, TS recording, H.264/AAC, screen capture, DirectShow capture devices and CPU/GPU encoders done; recording slicing/per-destination NIC pending |
 
 ### Verified locally on Windows 11 / WLAN
 
@@ -58,15 +59,18 @@ powershell -ExecutionPolicy Bypass -File scripts\clean-toolchain.ps1
 Outputs:
 
 ```
-build\bin\mcastctl.exe   CLI sender
-build\bin\mcastd.exe     daemon
-build\bin\mcastgui.exe   Qt6 desktop client (Qt runtime bundled)
-build\bin\web\           web assets (copied during build)
+build\bin\mcastctl.exe        CLI sender
+build\bin\mcastd.exe          daemon
+build\bin\mcastgui.exe        Qt6 desktop client (Qt runtime bundled)
+build\bin\McastPilot.exe      double-click GUI entry point (copy of mcastgui with app icon)
+build\bin\start-mcastgui.cmd  launch the GUI with the runtime PATH
+build\bin\start-mcastd.cmd    launch the daemon with the runtime PATH
+build\bin\start-mcastctl.cmd  launch the CLI with the runtime PATH
+build\bin\web\                web assets (copied during build)
 ```
 
-> `mcastgui.exe` can be launched by double-click; windeployqt plus the needed runtime DLLs are copied next to it.
-> `mcastctl` / `mcastd` need FFmpeg DLLs. Use `scripts\mcastctl.ps1` / `scripts\mcastd.ps1`,
-> or add `toolchain\msys64\ucrt64\bin` to your PATH.
+> The current `build\bin` includes the FFmpeg and Qt runtimes, so the whole folder can be copied to another Windows PC.
+> After a clean rebuild, use `scripts\mcastctl.ps1` / `scripts\mcastd.ps1`, or add `toolchain\msys64\ucrt64\bin` to your PATH; refresh the runtime DLLs before distributing.
 
 > On Windows, 360 Total Security and similar tools may flag self-built `mcastd.exe` as `HEUR/QVM...`
 > and delete or lock it. Add the project `build` directory to the trust/whitelist — do not disable
@@ -111,15 +115,18 @@ and set a custom token if needed (an empty token is generated automatically).
 
 The web UI supports:
 
-- Create / edit / start / stop / delete tasks
-- Adapter dropdown, read-only server media library, input probe
+- Create / edit / start / stop / delete / copy tasks (copies get `#2`, `#3`, ...)
+- Adapter dropdown, read-only server media library, input probe; source types: file / URL / Windows screen capture (fps, region, mouse) / DirectShow capture card or webcam (video, audio, fps, resolution)
+- Bitrate fields use Mbps; video bitrate up to 200 Mbps; optional output resolution scaling
+- Header/settings show local IPv4 addresses for B-machine access
 - Per-task live bitrate / buffer / drops / send errors
 - Live task logs
 - Up to 4 extra `group:port` destinations per task
 - Optional TS recording into the server data directory
-- Optional H.264 + AAC transcode (libx264; video/audio bitrate, preset, GOP)
+- Optional H.264 + AAC transcode; encoder: auto / CPU libx264 / NVIDIA NVENC / Intel QSV / AMD AMF, with CPU fallback
 - Receive monitor (multicast join / unicast listen, TS/CC stats)
-- "VLC" button for a running task, launching VLC on the **server desktop** (local access only)
+- "VLC" button for a running task, launching VLC on the **server desktop** (local access only); remote clients can copy a CMD command for the B PC
+- GUI closes to the system tray; double-click the tray icon to restore. Minimizing keeps the taskbar entry. Tray exit stops the mcastd instance it auto-started (externally started services are left alone)
 
 Default data directory `%LOCALAPPDATA%\Mcast\`:
 
@@ -146,7 +153,7 @@ Common options:
 
 ### 3. Qt6 desktop client
 
-Double-click `build\bin\mcastgui.exe`, or:
+Double-click `build\bin\McastPilot.exe`, or:
 
 ```powershell
 powershell -File scripts\mcastgui.ps1
@@ -238,16 +245,16 @@ gain a protocol dropdown and protocol-specific fields.
 
 ## Known limitations
 
-- **Cross-machine acceptance is still pending**: local loopback, browser/API, GUI and VLC have
-  passed, but a full "B machine browser + VLC playback" run is still to be recorded.
+- **B-machine stream reception has been verified**; a full browser remote-control + VLC playback acceptance run is still recommended.
 - Windows loopback multicast needs a small send burst window; current default is 5 ms.
-- Capture cards and screen capture are not implemented yet (M4 remaining).
-- Transcoding is software libx264 only; 4K high-frame-rate inputs may not sustain real time.
-  Hardware encoding and resolution scaling are not implemented.
+- Windows screen capture prefers DXGI Desktop Duplication (`ddagrab`) and falls back to FFmpeg gdigrab; capture cards/webcams use Windows DirectShow (dshow).
+- Transcoding supports CPU libx264 and hardware NVENC/QSV/AMF with CPU fallback; 4K high-frame-rate CPU encoding may not sustain real time.
+- Screen/capture currently encodes full frames with H.264 CBR, so bitrate is higher than remote-desktop tools such as ToDesk, which use changed-region coding, VBR/CRF, adaptive bitrate/fps and congestion control. For now scale screen output to 720p, 15 fps and 2–3 Mbps; VBR/CRF and adaptive rate are next.
 - Recording writes a raw CBR MPEG-TS stream; no slicing, retention policy, or rotation yet.
 - Qt desktop client uses 1 Hz REST polling; it does not subscribe to WebSocket events.
 - Desktop server URL/token are stored in a local QSettings INI file in plain text.
-- No installer or code signing for the desktop client.
+- No installer or code signing for the desktop client. The current deliverable is a portable Windows folder (`build\bin`), not a single-file exe.
+- Windows only at the moment; macOS/Linux require separate builds plus ports of Winsock, screen capture and service management. A Windows exe cannot run there directly.
 - Output is UDP MPEG-TS only; RTMP/SRT/RTSP/HLS are planned as described above.
 - "Open in VLC" works only when the web UI is opened on the server machine; a remote browser
   cannot launch a local VLC instance on another computer.

@@ -6,10 +6,13 @@
 
 > GitHub: <https://github.com/jiexu-bit/McastPilot>
 > 完整设计见 [DESIGN.md](DESIGN.md)；接手/交接请看 [HANDOVER.md](HANDOVER.md)（现状、代码地图、踩坑记录、下一步）。
+> 许可证：项目源码 **GPL-3.0**。分发前请阅读 [LICENSE](LICENSE) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - **C++20**，复用 **FFmpeg** 做解封装/编码，自研 TS 组播发送层
 - **C/S 架构**：`mcastd` 常驻服务端 + 原生 Web 控制台 + Qt6 桌面客户端
 - **多网卡**识别与强制绑定，**组播/单播**推流，TTL / DSCP / CBR / 实时统计
+- Windows **屏幕捕获**（gdigrab，帧率/区域/缩放可调）和 **DirectShow 采集卡/摄像头**（视频+音频），编码器可选 **CPU / NVIDIA / Intel / AMD**，不可用时自动回退 CPU
+- 任务可复制（自动追加 `#2/#3`），码率表单使用 Mbps，支持最高 200 Mbps 视频码率
 - 任务持久化、断流自动重连、内置 UDP/MPEG-TS 接收监测
 
 ## 状态
@@ -17,9 +20,9 @@
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M1 | 网卡枚举 + 组播/单播发送 + FFmpeg 封装 + CLI | 完成，本机回环已验证 |
-| M2 | `mcastd` + REST/WS + Web 控制台 + 接收监测 | 完成，本机联调已验证；跨机 B 电脑访问待测 |
+| M2 | `mcastd` + REST/WS + Web 控制台 + 接收监测 | 完成；B 电脑跨机收流已实测 |
 | M3 | Qt6 桌面客户端 | 完成，本机启动/连接/任务展示/启停/VLC 已验证 |
-| M4 | 采集/转码/录制/多目的地 | 进行中：多目的地 + TS 录制 + H.264/AAC 转码已完成；采集/屏幕待做 |
+| M4 | 采集/转码/录制/多目的地 | 进行中：多目的地、TS 录制、H.264/AAC、屏幕捕获、DirectShow 采集卡、CPU/GPU 编码已完成；录制切片/独立网卡待做 |
 
 ### M1 实测（Windows 11 / WLAN）
 
@@ -56,7 +59,7 @@
 | 高码率 | 4K HEVC 25 Mbps 持续发送，buffer 2–4%，0 丢包/错误 |
 | 打包 | windeployqt + 运行时 DLL 复制，双击 exe 可运行 |
 
-### M4 实测（多目的地 / 录制 / 转码）
+### M4 实测（多目的地 / 录制 / 转码 / 屏幕捕获 / GPU）
 
 | 项目 | 结果 |
 |---|---|
@@ -68,6 +71,16 @@
 | 跨编码 | HEVC 720p → H.264/AAC，ffprobe 输出 H.264 |
 | 转码循环 | 8s 文件连续跑 12s 跨循环，TS/CC 错误 0 |
 | copy 回归 | copy 模式 4.5 Mbps 正常，0 丢弃/错误 |
+| 屏幕捕获 | DXGI Desktop Duplication（`ddagrab`）优先；3440x1440 → 1280x720 @15 fps，AMD AMF，VBR 3.45 Mbps，0 丢弃/错误 |
+| 屏幕区域 | 800x600 @10 fps，自动选 AMF，3 Mbps CBR 正常 |
+| 低码率屏幕 | 640x480 @5 fps，1 Mbps CBR，0 丢包；修复了低码率下发送令牌桶无法凑满一个 1316B 包的问题 |
+| 屏幕缩放 | 3440x1440 → 1280x720 @15 fps，2 Mbps，0 丢包/错误 |
+| 关键帧 | AMF 改用 `lowlatency_high_quality`，GOP 2s；6 秒录制产生 4–5 个关键帧，后加入的 VLC 不再一直卡首帧 |
+| CFR 录制 | 屏幕/采集卡转码强制 CFR：30fps 录制 PTS 间隔稳定 0.0333s，播放不再忽快忽慢 |
+| 采集卡视频 | Webcam C170 640x480 @30 fps，H.264 1.2 Mbps，CBR 1.5 Mbps，0 丢弃/错误 |
+| 采集卡音视频 | Webcam C170 + 麦克风 @15 fps，H.264 + AAC，CBR 2.5 Mbps，0 丢弃/错误 |
+| 编码器选择 | CPU libx264、AMD h264_amf、auto（NVENC/QSV 不可用时自动回退）均已跑通 |
+| 设备枚举 | `/api/v1/devices` 返回 DirectShow 视频/音频设备，网页下拉可直接选择 |
 
 ## 构建
 
@@ -87,15 +100,18 @@ powershell -ExecutionPolicy Bypass -File scripts\clean-toolchain.ps1
 产物：
 
 ```
-build\bin\mcastctl.exe   命令行推流工具
-build\bin\mcastd.exe     常驻服务端
-build\bin\mcastgui.exe   Qt6 桌面客户端（已带 Qt 运行库）
-build\bin\web\           网页端静态资源（构建时自动复制）
+build\bin\mcastctl.exe        命令行推流工具
+build\bin\mcastd.exe          常驻服务端
+build\bin\mcastgui.exe        Qt6 桌面客户端（已带 Qt 运行库）
+build\bin\McastPilot.exe      双击启动的 GUI 入口（mcastgui 的副本，带应用图标）
+build\bin\start-mcastgui.cmd  双击启动 GUI（自动带运行库 PATH）
+build\bin\start-mcastd.cmd    命令行启动服务端（自动带运行库 PATH）
+build\bin\start-mcastctl.cmd  命令行启动推流工具（自动带运行库 PATH）
+build\bin\web\                网页端静态资源（构建时自动复制）
 ```
 
-> `mcastgui.exe` 已经通过 windeployqt 和运行时 DLL 复制做到双击可运行。
-> `mcastctl` / `mcastd` 依赖 FFmpeg DLL，请用 `scripts\mcastctl.ps1` / `scripts\mcastd.ps1` 包装运行，
-> 或把 `toolchain\msys64\ucrt64\bin` 加到你自己的 PATH。
+> 当前 `build\bin` 已补齐 FFmpeg 运行库和 Qt 运行库，整个文件夹可以直接拷到另一台 Windows 电脑使用。
+> 从源码重新构建时，仍建议用 `scripts\mcastctl.ps1` / `scripts\mcastd.ps1`，或把 `toolchain\msys64\ucrt64\bin` 加到 PATH；需要独立分发时再补齐运行库。
 
 > Windows 上 360 等安全软件可能把自编译的 `mcastd.exe` 误报为 `HEUR/QVM...` 并删除/锁死。
 > 请把 `F:\091-Opencode\推流工具\build` 加入信任区/白名单，而不是关闭杀毒软件。
@@ -137,15 +153,18 @@ powershell -File scripts\mcastd.ps1 `
 
 网页端支持：
 
-- 新建 / 编辑 / 启停 / 删除任务
-- 网卡下拉、媒体库只读浏览、输入探测
+- 新建 / 编辑 / 启停 / 删除 / 复制任务（复制自动追加 `#2/#3`）
+- 网卡下拉、媒体库只读浏览、输入探测；输入类型支持本地文件 / 网络 URL / Windows 屏幕捕获（帧率、区域、鼠标可选）/ DirectShow 采集卡/摄像头（视频、音频、帧率、分辨率）
+- 码率表单使用 Mbps；视频码率最高 200 Mbps；转码支持输出宽高缩放
+- 顶栏和设置显示本机 IPv4，便于 B 电脑访问
 - 每任务实时码率 / 缓冲 / 丢包 / 发送错误
 - 任务日志实时查看
 - 多目的地：一个任务最多 4 个额外 `group:port`
 - TS 录制：按任务开关，写入服务端数据目录
-- 转码：可选 H.264 + AAC（libx264，视频/音频码率、preset、GOP 可配）
+- 转码：可选 H.264 + AAC；编码器可选 **自动 / CPU libx264 / NVIDIA NVENC / Intel QSV / AMD AMF**，硬件不可用自动回退 CPU
 - 接收监测（组播加入 / 单播监听、TS/CC 统计）
-- 任务运行中可点“VLC”按钮，在**服务器本机桌面**直接打开 VLC 播放该流（仅本机访问时可用）
+- 任务运行中可点“VLC”按钮，在**服务器本机桌面**直接打开 VLC；远程访问时可点“B 命令”复制一条 CMD 命令，在 B 电脑粘贴运行即可启动 VLC（同一局域网，无需互联网）
+- GUI 关闭窗口到系统托盘，双击托盘图标恢复；最小化保留任务栏图标。托盘菜单“退出 McastPilot”会停止本程序自动启动的 mcastd（外部服务不会被误杀）
 
 默认数据目录 `%LOCALAPPDATA%\Mcast\`：
 
@@ -172,7 +191,7 @@ recordings/      勾选录制后生成的 TS 文件（<taskid>_<时间戳>.ts）
 
 ### 3. Qt6 桌面客户端
 
-直接双击 `build\bin\mcastgui.exe`，或：
+直接双击 `build\bin\McastPilot.exe`，或：
 
 ```powershell
 powershell -File scripts\mcastgui.ps1
@@ -261,22 +280,38 @@ Pipeline(解封装/封装)
 
 任务模型会增加协议选择、目标 URL/服务器/流密钥等字段，网页端增加协议下拉和对应表单；UDP 之外的协议由 FFmpeg 负责传输，断流重连仍由 TaskManager 统一管理。
 
+## 参数解释
+
+- **CBR（固定码率）**：发送端持续按设定带宽发流，静态画面也会补空包。稳定、容易规划，但会浪费带宽。
+- **VBR（可变码率）**：按画面复杂度分配码率，静态画面更省带宽；质量值越小画质越高、码率越大。
+- **GOP（关键帧间隔）**：每隔多少帧插入一个关键帧。越短，丢包/新加入的播放器恢复越快，但关键帧更占带宽；0 表示自动（当前约 2 秒）。
+- **TTL**：组播包可经过的路由跳数；同一交换机下 16 通常足够。
+- **DSCP**：IP QoS 优先级标记；交换机/路由器支持时才有效。
+- **环形缓冲**：吸收编码/网络抖动；越大越抗抖，但增加内存和延迟。
+- **UDP 包大小**：必须是 188 的倍数；1316 = 7 个 TS 包，兼容性较好。
+
 ## 已知限制
 
-- **跨机（第二台电脑）未实测**：M1 本机回环、M2 本机浏览器/接口均已通过，但“B 电脑浏览器管理 + VLC 稳定播放”还没跑。
+- **B 电脑跨机收流已实测**；浏览器远程管理 + 完整 VLC 播放流程仍建议再走一遍验收。
 - Windows 本机回环的组播发送突发窗口不能太大：当前默认 5 ms；跨机建议实测后再调 `--muxrate`。
-- 发送端默认 `copy`，也可选 H.264/AAC 软件转码；采集卡、屏幕捕获尚未实现。
+- 发送端默认 `copy`，也可选 H.264/AAC 转码；屏幕捕获已支持，采集卡尚未实现。
 - Qt 桌面端目前用 REST 1Hz 轮询，没有接 WebSocket；实时性足够，但不如 Web 端推送即时。
 - 桌面端的服务器地址和 token 保存在本机 `QSettings` INI 中（明文），没有接 Windows 凭据管理器。
 - 桌面端是源码构建产物，没有做安装包/签名；换机器需要带 `build\bin` 下的 Qt 运行库或重新构建。
+- 当前交付是 Windows 便携文件夹（`build\bin`），不是单文件 exe；单文件需要静态 Qt/FFmpeg 或自解压封装，尚未做。
+- 当前只在 Windows 上编译/打包；macOS/Linux 需要各自编译，并移植 Winsock/屏幕捕获/服务管理，不能直接运行 Windows exe。
 - 输出目前只有 UDP 组播/单播 MPEG-TS；RTMP/SRT/RTSP/HLS 属于后续协议扩展，见上文路线。
-- “用 VLC 打开”只能在服务器本机访问网页时使用；从 B 电脑点击会弹提示并给出可复制的 VLC 地址，不会静默失败。
+- “VLC”按钮只能在服务器本机访问网页时使用；从 B 电脑点击会复制一条可在 B 的 CMD 中运行的 VLC 启动命令，不会静默失败。
 - 认证默认关闭；一旦 `--listen 0.0.0.0` 暴露到局域网，建议在设置里启用 token，避免任何人都能控制推流。GUI 自动启动本机服务时会监听 `0.0.0.0`，测试环境外请开启认证。
 - 局域网 HTTP，没有 HTTPS / 用户体系；跨机使用请只放在可信网络。
 - 任务状态不跨服务重启自动恢复：`tasks.json` 会保留任务，但重启后统一回到 `idle`。
 - 录制写的是 CBR MPEG-TS 原始流，不做切片、滚动清理或转码；文件路径固定为数据目录 `recordings/`。
-- 转码是软件 libx264 编码，4K 高帧率源可能跟不上实时；暂不支持硬件编码、分辨率缩放。
-- 采集卡、屏幕捕获尚未实现，属于 M4 后续。
+- 编码器可选 `auto / cpu / nvidia / intel / amd`；`auto` 按 NVENC → QSV → AMF → libx264 尝试，硬件不可用会回退 CPU。CPU 4K 高帧率可能跟不上，优先用 GPU。
+- 屏幕捕获仅 Windows（优先 DXGI `ddagrab`，失败回退 gdigrab）；采集卡/摄像头使用 Windows DirectShow（dshow），设备名可由 `/api/v1/devices` 枚举。
+- 采集卡实测使用的是 USB 摄像头 C170 + 麦克风，不是专业 PCIe 采集卡；设备支持的帧率/分辨率以驱动为准（例如 C170 在 640x480 下不支持 10 fps）。
+- 屏幕捕获没有音频；如需要音画同步，后续接采集卡或系统回环音频。
+- 3440×1440/3840×2160 + 100 Mbps 对普通 Wi‑Fi 很容易超过链路能力，UDP 丢包会表现为花屏、条纹和“每 2 秒闪一下”；这不是 GOP 单独造成的。先降到 1280×720、10–30 Mbps 以内，或改用有线/5GHz。
+- 屏幕/采集卡当前是整帧 H.264 + CBR，码率通常高于 ToDesk 这类远程桌面：它们会按屏幕变化区域编码、VBR/CRF、自适应码率和帧率、拥塞控制。建议屏幕任务先缩放 720p、15fps、2–3 Mbps；后续会增加 VBR/CRF 与自适应码率。
 - 接收监测同一时间只跑一路；多路同时监测留给后续版本。
 - 仅 IPv4；Linux 分支代码在，但未编译验证。
 - FFmpeg 对 B 帧流会打印 `dts < pcr, TS is invalid`，输出本身可正常解码，已在日志层过滤。
