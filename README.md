@@ -5,7 +5,7 @@
 组播推流控制台 —— 把 VLC 里点来点去的配置，变成**一次预设、一键启停**。
 
 > GitHub: <https://github.com/jiexu-bit/McastPilot>
-> 完整设计见 [DESIGN.md](DESIGN.md)；接手/交接请看 [HANDOVER.md](HANDOVER.md)（现状、代码地图、踩坑记录、下一步）。
+> 完整设计见 [DESIGN.md](DESIGN.md)；接手/交接请看 [HANDOVER.md](HANDOVER.md)（现状、代码地图、踩坑记录、下一步）；当前状态见 [STATUS.md](STATUS.md)。
 > 许可证：项目源码 **GPL-3.0**。分发前请阅读 [LICENSE](LICENSE) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - **C++20**，复用 **FFmpeg** 做解封装/编码，自研 TS 组播发送层

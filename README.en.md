@@ -5,7 +5,7 @@
 Multicast streaming console — turn VLC's click-heavy setup into **one preset, one-click start/stop**.
 
 > GitHub: <https://github.com/jiexu-bit/McastPilot>
-> Full design: [DESIGN.md](DESIGN.md). Handover notes (Chinese): [HANDOVER.md](HANDOVER.md).
+> Full design: [DESIGN.md](DESIGN.md). Handover notes (Chinese): [HANDOVER.md](HANDOVER.md). Current status: [STATUS.md](STATUS.md).
 > License: project source is **GPL-3.0**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing.
 
 - **C++20**, FFmpeg for demux/decode/encode, custom MPEG-TS multicast sender
