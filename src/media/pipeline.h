@@ -116,6 +116,7 @@ private:
     std::atomic<uint64_t> recorded_bytes_{0};
 
     std::atomic<int64_t> rate_bps_{0};
+    std::atomic<bool> rate_decided_{false};
     int64_t started_us_ = 0;
 
     mutable std::mutex error_mutex_;

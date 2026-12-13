@@ -1,0 +1,159 @@
+version: 1
+language: zh-CN
+
+repowiki:
+  notes:
+    - text: "技术栈与版本固定为：C++20；FFmpeg（libavformat、libavcodec、libavutil、libavdevice、libswresample、libswscale）；Qt6 Widgets/Network；cpp-httplib 0.66.0（third_party/httplib.h）；nlohmann/json 3.12.0（third_party/nlohmann/json.hpp）；CMake 3.25 及以上；Windows 下使用 MSYS2 UCRT64 便携工具链。不要引入其他版本号或依赖。"
+    - text: "交付事实：构建产物为 mcastctl、mcastd、mcastgui、McastPilot.exe、start-*.cmd 与 web/ 静态资源；当前仅在 Windows 上编译打包，交付形态是 build/bin 便携文件夹而非单文件安装包；源码许可证 GPL-3.0；网络仅支持 IPv4。"
+    - text: "能力边界必须如实标注：输出只有 UDP 组播/单播 MPEG-TS；RTMP、SRT、RTSP、HLS 属于规划；局域网 HTTP 没有 HTTPS 和用户体系；接收监测同时只支持一路；任务状态不跨服务重启恢复（重启后回到 idle）；屏幕捕获仅 Windows。"
+    - text: "实测数据口径：只引用 README.md、STATUS.md、HANDOVER.md 中已记录的结果，并注明环境（如 Windows 11 / WLAN、Webcam C170 + 麦克风）；B 电脑浏览器完整流程、专业 PCIe 采集卡等未完成项写“待验收”，不得补造数字。"
+    - text: "语言与术语：正文使用简体中文；mcastd、mcastctl、TS、CBR、VBR、GOP、TTL、DSCP、Sink 等英文术语保留原文，首次出现给出中文解释；命令、路径、JSON 字段名保持原样。"
+    - text: "禁止编造：不得声称存在安装包或签名、HTTPS、用户体系、macOS/Linux 可直接运行、已实现的 RTMP/SRT、多路监测或未验证的性能数据。代码结论以 src/ 实现为准，并交叉引用 README.md、DESIGN.md、HANDOVER.md、STATUS.md。"
+  documents:
+    - title: 项目概览与术语
+      parent: ""
+      template: product_requirement
+      goal: >-
+        说明 McastPilot 的定位——把 VLC 里手动点选的组播推流配置变成“一次预设、一键启停”，
+        交代目标与非目标、M1–M4 里程碑状态、三种使用入口（CLI、Web 控制台、Qt 桌面端）与交付产物，
+        并补充核心术语表：组播/单播、MPEG-TS、CBR/VBR、GOP、TTL、DSCP、muxrate、pkt_size、环形缓冲。
+      hints: >-
+        参考 README.md 开头的定位与“状态”“构建”“目录”章节、DESIGN.md 第 1/2/10 节、
+        STATUS.md、THIRD_PARTY_NOTICES.md、LICENSE。术语解释可参考 README.md“参数解释”一节。
+    - title: 总体架构与进程模型
+      parent: ""
+      template: architecture
+      goal: >-
+        描述 mcastd 常驻服务端 + 原生 Web 控制台 + Qt6 桌面客户端 + mcastctl CLI 的 C/S 组成，
+        进程与线程模型（HTTP/WebSocket 线程、TaskManager 工作线程、Pipeline 的 reader/sender 线程），
+        以及 src/ 模块依赖与 CMake 目标（mcast_core、mcastd、mcastctl、mcastgui）之间的关系。
+      hints: >-
+        参考 DESIGN.md 第 3/4 节、HANDOVER.md 第 2/4 节、CMakeLists.txt、
+        src/server/main.cpp、src/task/task_manager.h、src/api/http_server.h。
+    - title: 推流数据通路
+      parent: 总体架构与进程模型
+      template: architecture
+      goal: >-
+        按顺序讲清一条任务从输入到发出的完整链路：FFmpeg 解封装 → 可选 H.264/AAC 转码 →
+        MPEG-TS 封装 → 时间戳归一化 → CBR 节奏与令牌桶 → ByteRing 环形缓冲 →
+        MulticastSender 发送 → 多目的地复制与 TS 录制；标注关键函数、线程归属与丢弃/阻塞语义。
+      hints: >-
+        参考 src/media/pipeline.cpp 与 pipeline.h、src/media/transcoder.cpp、
+        src/common/byte_ring.h、src/net/multicast_sender.cpp、
+        HANDOVER.md 3.1–3.6、DESIGN.md 第 4/5 节。
+    - title: 组播发送层与网卡绑定
+      parent: 总体架构与进程模型
+      template: architecture
+      goal: >-
+        说明网卡枚举与 source_ip 强制绑定、组播/单播统一处理、socket 选项
+        （TTL、DSCP、组播回环、发送缓冲）、非阻塞发送与丢包/错误统计、
+        1316 字节（7 个 TS 包）对齐、Windows 定时器节奏以及低码率令牌桶修复。
+      hints: >-
+        参考 src/net/nic.cpp、src/net/platform.cpp、src/net/multicast_sender.cpp 与 .h、
+        HANDOVER.md 3.1–3.3 与第 7 节踩坑记录、DESIGN.md 5.1–5.4。
+    - title: 输入源与编码管线
+      parent: 总体架构与进程模型
+      template: architecture
+      goal: >-
+        覆盖 file / url / screen / DirectShow 四类输入，copy 与 H.264/AAC 转码两种模式，
+        auto/cpu/nvidia/intel/amd 编码器选择与硬件不可用回退 CPU 的逻辑，
+        以及 ddagrab/gdigrab 屏幕捕获、DirectShow 音视频采集、强制 CFR、GOP/关键帧与输出缩放。
+      hints: >-
+        参考 src/media/pipeline.cpp 的输入打开与参数拼装、src/media/transcoder.cpp、
+        src/media/probe.cpp、HANDOVER.md 3.16–3.19、README.md 的屏幕捕获与编码器章节。
+    - title: 任务模型与生命周期
+      parent: ""
+      goal: >-
+        说明 TaskSpec 字段与嵌套 JSON（source/output/mux/encode/restart）的映射与校验，
+        TaskManager 的状态机（idle/running/停止与错误切换）、启动与停止、
+        1Hz 统计采样、tasks.json 原子持久化、服务重启后回到 idle、
+        文件 EOF 的退避自动重连，以及每任务日志环形缓冲。
+      hints: >-
+        参考 src/task/task.h 与 task.cpp、src/task/task_manager.h 与 task_manager.cpp、
+        HANDOVER.md 3.9、DESIGN.md 6.2/6.3。
+    - title: REST 与 WebSocket API
+      parent: ""
+      goal: >-
+        列出 /api/v1 全部端点（health、nics、media、tasks、start/stop、stats、logs、probe、
+        settings、monitor、events）的请求与响应要点，说明 Bearer token 与 WebSocket
+        ?token= 鉴权、认证开关下的 401/403 语义、WS 任务与日志事件推送，以及本机 VLC 接口的访问限制。
+      hints: >-
+        参考 src/api/http_server.cpp 与 http_server.h、README.md“API 摘要”、DESIGN.md 第 6 节。
+    - title: Web 控制台
+      parent: ""
+      goal: >-
+        讲解 native Web 控制台的页面结构（web/index.html + app.js + style.css）：
+        任务列表与新建/编辑/复制/启停/删除、按输入类型动态显示的表单字段、Mbps 码率表单、
+        网卡与 DirectShow 设备下拉、媒体库浏览、实时统计与日志、接收监测面板、
+        VLC 与“B 命令”、认证设置，以及 WebSocket 事件如何驱动界面刷新。
+      hints: >-
+        参考 web/index.html、web/app.js、web/style.css、README.md“网页端支持”一节。
+    - title: Qt6 桌面客户端
+      parent: ""
+      goal: >-
+        说明 mcastgui 的组成与行为：ApiClient 的 REST 1Hz 轮询、MainWindow 的任务卡片与操作、
+        TaskDialog 的动态表单、媒体浏览/日志/接收监测对话框、系统托盘与关闭/最小化行为、
+        自动启动与停止自有 mcastd、VLC 本机播放，以及 QSettings 明文保存服务器地址与 token 的限制。
+      hints: >-
+        参考 src/gui/api_client.cpp、main_window.cpp、task_dialog.cpp、dialogs.cpp、
+        README.md 第 3 节、DESIGN.md 第 16 节。
+    - title: 配置、媒体库与访问安全
+      parent: ""
+      goal: >-
+        梳理 AppConfig 与 config.json 字段、默认数据目录 %LOCALAPPDATA%\Mcast 下的
+        config.json / tasks.json / logs / recordings，媒体库白名单与路径规范化、
+        junction/符号链接与路径穿越防护、网络 URL 输入放行规则、token 生成与认证边界、
+        滚动日志与原子写文件。
+      hints: >-
+        参考 src/common/config.h 与 config.cpp、src/common/file_log.cpp、
+        src/server/main.cpp 的启动参数、DESIGN.md 第 7 节、README.md 默认数据目录与参数表。
+    - title: 构建、打包与跨机部署
+      parent: ""
+      goal: >-
+        说明便携 MSYS2 UCRT64 工具链的安装/卸载脚本、CMake 配置与四个构建目标、
+        copy_web 静态资源复制、windeployqt 与额外运行库复制、start-*.cmd 启动器、
+        build/bin 便携目录的分发方式，以及跨机访问时的监听地址、防火墙与杀毒软件白名单注意事项。
+      hints: >-
+        参考 scripts/setup-toolchain.ps1、build.ps1、mcastctl.ps1、mcastd.ps1、mcastgui.ps1、
+        clean-toolchain.ps1、CMakeLists.txt、README.md“构建”与“快速使用”章节。
+    - title: 测试与实测数据
+      parent: ""
+      goal: >-
+        介绍 tests/udp_receiver.py 与 ffplay/VLC 的接收验证方法、组播回环与 “udp://@” 写法，
+        并按 M1–M4 汇总 README/STATUS/HANDOVER 中记录的实测项与结果，
+        标注测试环境（本机回环、Windows 11/WLAN、C170 + 麦克风等），并明确哪些流程仍待验收。
+      hints: >-
+        参考 tests/udp_receiver.py、README.md 的 M1–M4 实测表、HANDOVER.md 第 6 节、STATUS.md。
+    - title: 已知限制与故障排查
+      parent: ""
+      goal: >-
+        汇总已知限制并按“现象 → 原因 → 处理”组织排查建议：Wi‑Fi 高码率/4K 丢包与花屏、
+        VLC 必须写 udp://@ 才能加入组播、跨机 VLC 需复制“B 命令”、认证默认关闭的暴露风险、
+        360 等杀软误报、FFmpeg dts<pcr 日志、仅 Windows/仅 IPv4、接收监测单路等。
+      hints: >-
+        参考 README.md“已知限制”、HANDOVER.md 第 7/8 节、STATUS.md“待处理”。
+    - title: 路线图与协议扩展
+      parent: ""
+      goal: >-
+        讲清后续演进：把 UDP 发送层抽象为 OutputSink（UdpTsSink / FfmpegUrlSink / FileSink），
+        RTMP/RTMPS、SRT/RTP、RTSP、HLS 的分阶段计划，FEC 与自适应码率、
+        录制切片与清理、多目的地独立网卡、中英文切换、跨平台移植与单文件封装；
+        严格区分“已实现”和“规划中”。
+      hints: >-
+        参考 DESIGN.md 第 15 节、README.md“后续协议规划”、STATUS.md 的 M5 与下一步建议。
+    - title: 交接要点与踩坑记录
+      parent: ""
+      goal: >-
+        面向接手者汇总关键实现与踩坑：时间戳归一化、Windows 定时器节奏、环形缓冲与 TS 对齐、
+        FFmpeg 日志过滤、CMake/DLL 部署、AMF 周期关键帧、屏幕/采集卡强制 CFR、
+        低码率令牌桶修复；给出代码地图、构建运行入口与接手 Checklist。
+      hints: >-
+        参考 HANDOVER.md 3.1–3.19、第 4 节代码地图、第 7 节踩坑记录、第 11 节交接 Checklist、
+        DESIGN.md 第 13/14 节实现记录、README.md“目录”。
+
+knowledgecard:
+  notes:
+    - text: "模块边界按源码目录划分：src/common（日志、环形缓冲、配置、滚动文件日志）、src/net（网卡枚举、平台层、组播发送、UDP/TS 接收监测）、src/media（FFmpeg 输入、TS 封装、发送节奏、转码、probe）、src/task（任务模型、TaskManager、持久化、1Hz 采样、自动重连）、src/api（REST/WebSocket、token 鉴权、静态页）、src/server（mcastd 入口）、src/cli（mcastctl）、src/gui（Qt6 客户端）、web（原生控制台）。跨目录依赖按 CMake 目标 mcast_core、mcastd、mcastctl、mcastgui 说明。"
+    - text: "除模块卡外，生成三条业务链路卡：推流链路（TaskManager → Pipeline → Transcoder → TS mux → MulticastSender/ByteRing）、接收监测链路（ApiServer → UdpReceiver → TS/CC 统计）、任务生命周期（create → start → 1Hz stats → auto-restart → persist）。每张卡列出关键文件与入口函数。"
+    - text: "卡片写法：每张卡包含职责、关键类型与函数、依赖方向、相关配置项、已知坑；引用仓库相对路径和符号，不整段复制代码。"
+    - text: "卡片语言与事实口径同 Wiki：简体中文，术语首次出现给中文解释；只引用已实测数据，未实现能力明确标注为规划。"

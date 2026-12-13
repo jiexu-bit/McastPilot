@@ -70,6 +70,7 @@ private:
         int64_t next_pts = 0;
         int64_t last_pts = 0;
         int64_t frame_duration = 1;
+        int64_t wall_start_us = 0;
         bool audio = false;
     };
 

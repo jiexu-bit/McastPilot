@@ -258,7 +258,7 @@
             <span title="VBR 质量值 1–51：数值越小质量越高、码率越大；屏幕录制建议 20–28。">质量值（VBR）</span>
             <input id="fQuality" type="number" value="23" min="1" max="51">
           </label>
-          <p class="muted small full">屏幕/采集提示：4K + 100 Mbps 对 Wi‑Fi 压力很大，容易丢包花屏；建议先试 1280×720、15–30fps、2–5 Mbps，VBR 质量 22–26。GOP 越短恢复越快但关键帧更占带宽，0 = 自动约 2 秒。</p>
+          <p class="muted small full">屏幕/采集提示：4K + 100 Mbps 对 Wi‑Fi 压力很大，容易丢包花屏；建议先试 1280×720、15–30fps、2–5 Mbps，VBR 质量 22–26。GOP 越短恢复越快但关键帧更占带宽，0 = 自动（屏幕/采集 1 秒，文件 2 秒）。</p>
           <label class="field encode-only">
             <span title="preset = 编码速度/压缩率权衡：ultrafast 最快、体积大；slow 压缩更好但更吃 CPU/GPU。">preset</span>
             <select id="fPreset">
@@ -273,7 +273,7 @@
             </select>
           </label>
           <label class="field encode-only">
-            <span title="GOP = 关键帧间隔：越短，丢包/后加入的播放器越快恢复，但关键帧更占带宽；0 = 自动（约 2 秒）。">GOP（0 = 自动）</span>
+            <span title="GOP = 关键帧间隔：越短，丢包/后加入的播放器越快恢复，但关键帧更占带宽；0 = 自动（屏幕/采集 1 秒，文件 2 秒）。">GOP（0 = 自动）</span>
             <input id="fGop" type="number" value="0" min="0" max="600">
           </label>
 

@@ -155,6 +155,7 @@ bool Pipeline::Start(const PipelineConfig& config, std::string& err) {
 
     frames_.store(0);
     muxed_bytes_.store(0);    rate_bps_.store(0);
+    rate_decided_.store(false, std::memory_order_relaxed);
     sample_bytes_.store(0);
     sample_us_.store(0);
     bitrate_mbps_.store(0.0);
@@ -485,8 +486,14 @@ void Pipeline::ReaderLoop() {
             avformat_flush(ic);
         }
 
+        // Real VBR: no null-packet CBR padding and no fixed-rate pacer. The
+        // encoder output (paced by live capture) is sent as-is, which cuts the
+        // constant airtime drastically for mostly-static desktops. An explicit
+        // muxrate still enables CBR padding for VBR encodes.
+        const bool vbr_unpaced =
+            transcode && config_.rate_control == "vbr" && config_.muxrate <= 0;
         muxrate = config_.muxrate;
-        if (muxrate <= 0) {
+        if (muxrate <= 0 && !vbr_unpaced) {
             int64_t guess = 0;
             if (transcode) {
                 guess = config_.video_bitrate;
@@ -507,13 +514,22 @@ void Pipeline::ReaderLoop() {
             muxrate = static_cast<int64_t>(static_cast<double>(guess) * 1.15);
             if (muxrate < 1000000) muxrate = 1000000;
         }
+        if (vbr_unpaced) muxrate = 0;
         rate_bps_.store(muxrate, std::memory_order_relaxed);
+        rate_decided_.store(true, std::memory_order_relaxed);
 
-        LOG_INFO("output: mpegts CBR %.3f Mbps -> %s:%u, pkt=%d B, ring=%llu KB%s",
-                 static_cast<double>(muxrate) / 1e6, config_.mcast.group.c_str(),
-                 static_cast<unsigned>(config_.mcast.port), config_.pkt_size,
-                 static_cast<unsigned long long>(config_.buffer_bytes / 1024),
-                 transcode ? " (transcode H.264/AAC)" : " (copy)");
+        if (muxrate > 0) {
+            LOG_INFO("output: mpegts CBR %.3f Mbps -> %s:%u, pkt=%d B, ring=%llu KB%s",
+                     static_cast<double>(muxrate) / 1e6, config_.mcast.group.c_str(),
+                     static_cast<unsigned>(config_.mcast.port), config_.pkt_size,
+                     static_cast<unsigned long long>(config_.buffer_bytes / 1024),
+                     transcode ? " (transcode H.264/AAC)" : " (copy)");
+        } else {
+            LOG_INFO("output: mpegts VBR -> %s:%u, pkt=%d B, ring=%llu KB (transcode)",
+                     config_.mcast.group.c_str(),
+                     static_cast<unsigned>(config_.mcast.port), config_.pkt_size,
+                     static_cast<unsigned long long>(config_.buffer_bytes / 1024));
+        }
         if (!config_.record_path.empty()) {
             LOG_INFO("recording: %s", config_.record_path.c_str());
         }
@@ -535,7 +551,7 @@ void Pipeline::ReaderLoop() {
         oc->pb = avio;
         oc->flags |= AVFMT_FLAG_FLUSH_PACKETS;
 
-        av_dict_set_int(&opts, "muxrate", muxrate, 0);
+        if (muxrate > 0) av_dict_set_int(&opts, "muxrate", muxrate, 0);
         av_dict_set(&opts, "pcr_period", "20", 0);
         av_dict_set(&opts, "pat_period", "0.2", 0);
         ret = avformat_write_header(oc, &opts);
@@ -743,21 +759,40 @@ void Pipeline::SenderLoop() {
         const double elapsed = std::chrono::duration<double>(now - last).count();
         last = now;
 
+        if (!rate_decided_.load(std::memory_order_relaxed)) {
+            // ReaderLoop has not picked CBR/VBR yet (encoder still starting).
+            net::PreciseSleep(1000);
+            continue;
+        }
+        const int64_t rate_bps = rate_bps_.load(std::memory_order_relaxed);
+        const bool vbr = rate_bps <= 0;
         const double bytes_per_second =
-            std::max<double>(static_cast<double>(rate_bps_.load(std::memory_order_relaxed)) / 8.0,
-                             1000.0);
-        if (!logged_rate && bytes_per_second > 100000.0) {
-            LOG_INFO("sender pacing at %.3f Mbps (%d B/pkt)", bytes_per_second * 8.0 / 1e6,
-                     pkt_size);
-            logged_rate = true;
+            vbr ? 0.0
+                : std::max<double>(static_cast<double>(rate_bps) / 8.0, 1000.0);
+        if (!logged_rate) {
+            if (vbr) {
+                LOG_INFO("sender: VBR, capture-paced (%d B/pkt)", pkt_size);
+                logged_rate = true;
+            } else if (bytes_per_second > 100000.0) {
+                LOG_INFO("sender pacing at %.3f Mbps (%d B/pkt)", bytes_per_second * 8.0 / 1e6,
+                         pkt_size);
+                logged_rate = true;
+            }
         }
 
-        // Always allow at least one full packet in the burst. Without this,
-        // low muxrates (e.g. 1 Mbps) cap the bucket below pkt_size and the
-        // sender never emits a packet.
-        const double burst_bytes =
-            std::max<double>(static_cast<double>(pkt_size), bytes_per_second * 0.005);
-        budget = std::min(burst_bytes, budget + elapsed * bytes_per_second);
+        if (vbr) {
+            // VBR: the capture path already paces production in real time;
+            // drain whatever is queued. Cap one wake at ~256 packets so a
+            // momentary encoder burst is still spread over a few sends.
+            budget = 256.0 * static_cast<double>(pkt_size);
+        } else {
+            // Always allow at least one full packet in the burst. Without this,
+            // low muxrates (e.g. 1 Mbps) cap the bucket below pkt_size and the
+            // sender never emits a packet.
+            const double burst_bytes =
+                std::max<double>(static_cast<double>(pkt_size), bytes_per_second * 0.005);
+            budget = std::min(burst_bytes, budget + elapsed * bytes_per_second);
+        }
 
         int sent = 0;
         while (budget >= static_cast<double>(pkt_size) && sent < 256) {
@@ -784,7 +819,7 @@ void Pipeline::SenderLoop() {
 
         if (sent == 0) {
             int64_t wait_us = 2000;
-            if (ring_ && ring_->Size() > 0) {
+            if (!vbr && ring_ && ring_->Size() > 0) {
                 const double deficit =
                     static_cast<double>(pkt_size) - std::max(0.0, budget);
                 wait_us = static_cast<int64_t>(deficit / bytes_per_second * 1e6);

@@ -14,6 +14,7 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -105,6 +106,11 @@ void ApplyEncoderOptions(AVCodecContext* enc, const std::string& encoder,
         if (vbr) {
             const std::string crf = std::to_string(settings.quality);
             av_opt_set(enc->priv_data, "crf", crf.c_str(), 0);
+        } else {
+            // ABR (bit_rate only) overshoots badly on busy screen content and
+            // would starve the CBR sender. nal-hrd=cbr makes x264 honour the
+            // VBV limits set on the codec context.
+            av_opt_set(enc->priv_data, "x264-params", "nal-hrd=cbr:force-cfr=1", 0);
         }
         return;
     }
@@ -135,7 +141,11 @@ void ApplyEncoderOptions(AVCodecContext* enc, const std::string& encoder,
         av_opt_set(enc->priv_data, "usage", "lowlatency_high_quality", 0);
         av_opt_set(enc->priv_data, "rc", vbr ? "qvbr" : "cbr", 0);
         const std::string quality = std::to_string(settings.quality);
-        if (vbr) av_opt_set(enc->priv_data, "qvbr_quality_level", quality.c_str(), 0);
+        if (vbr) {
+            av_opt_set(enc->priv_data, "qvbr_quality_level", quality.c_str(), 0);
+        } else {
+            av_opt_set(enc->priv_data, "enforce_hrd", "1", 0);
+        }
     }
 }
 
@@ -224,6 +234,7 @@ bool Transcoder::InitVideo(State& state, std::string& err) {
     if (fps.num <= 0 || fps.den <= 0) fps = state.decoder->framerate;
     if (fps.num <= 0 || fps.den <= 0) fps = AVRational{25, 1};
 
+    const bool cbr = Lower(settings_.rate_control) != "vbr";
     AVCodecContext* enc = nullptr;
     std::string selected;
     std::string last_error;
@@ -246,8 +257,19 @@ bool Transcoder::InitVideo(State& state, std::string& err) {
         candidate->time_base = AVRational{1, 90000};
         candidate->framerate = fps;
         candidate->bit_rate = settings_.video_bitrate;
+        if (cbr) {
+            // Enforce the target as a ceiling: without VBV limits the encoder
+            // may overshoot and the CBR pacer then throttles below the real
+            // production rate (ring overflow -> broken TS -> VLC artifacts).
+            candidate->rc_max_rate = settings_.video_bitrate;
+            candidate->rc_buffer_size = std::max(settings_.video_bitrate / 2, 100000);
+            if (name != "libx264") candidate->rc_min_rate = settings_.video_bitrate;
+        }
         const int fps_integer = std::max(1, static_cast<int>(av_q2d(fps) + 0.5));
-        candidate->gop_size = settings_.gop > 0 ? settings_.gop : fps_integer * 2;
+        // Live sources (screen/capture) use 1 s keyframes so a late-joining
+        // VLC starts sooner and a lost packet recovers faster. Files keep 2 s.
+        const int gop_seconds = settings_.force_cfr ? 1 : 2;
+        candidate->gop_size = settings_.gop > 0 ? settings_.gop : fps_integer * gop_seconds;
         candidate->max_b_frames = 0;
         candidate->thread_count = 0;
         candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -422,7 +444,21 @@ bool Transcoder::EncodeFrame(State& state, AVFrame* frame, const PacketSink& sin
                              std::string& err) {
     if (!state.audio) {
         int64_t out_pts = state.next_pts;
-        if (!settings_.force_cfr) {
+        if (settings_.force_cfr) {
+            // Frame-count CFR keeps the PTS grid uniform, but when encoding or
+            // capture lags behind realtime the media clock drifts away from
+            // wall time and the CBR stream runs dry (VLC stalls every few
+            // seconds). Jump the PTS forward to wall time so the muxer fills
+            // the gap with null packets instead of starving the receiver.
+            const int64_t now_us = av_gettime_relative();
+            if (state.wall_start_us == 0) state.wall_start_us = now_us;
+            const int64_t wall_ticks =
+                av_rescale(now_us - state.wall_start_us, 90000, 1000000);
+            if (wall_ticks > out_pts + 2 * state.frame_duration) {
+                out_pts = ((wall_ticks + state.frame_duration - 1) / state.frame_duration) *
+                          state.frame_duration;
+            }
+        } else {
             const int64_t timestamp = frame->best_effort_timestamp != AV_NOPTS_VALUE
                                           ? frame->best_effort_timestamp
                                           : frame->pts;
