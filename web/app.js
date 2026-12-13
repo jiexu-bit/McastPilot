@@ -504,9 +504,10 @@
       : '—';
     const mux = task.mux || {};
     const muxrate = Number(mux.muxrate) || 0;
-    parts.mux.textContent = muxrate > 0
-      ? `CBR ${(muxrate / 1e6).toFixed(2)} Mbps`
-      : 'CBR 自动';
+    const rateControl = ((task.encode || {}).rate_control || 'cbr').toLowerCase();
+    parts.mux.textContent = rateControl === 'vbr'
+      ? (muxrate > 0 ? `VBR（封顶 ${(muxrate / 1e6).toFixed(2)} Mbps）` : 'VBR 自动')
+      : (muxrate > 0 ? `CBR ${(muxrate / 1e6).toFixed(2)} Mbps` : 'CBR 自动');
 
     const fill = Number(stats.buffer_fill) || 0;
     parts.buffer.textContent = live ? `${fill.toFixed(0)}%` : '—';

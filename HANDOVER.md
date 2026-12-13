@@ -333,6 +333,20 @@ idle → starting → running → stopping → idle
 - 屏幕/采集卡转码强制 CFR，避免录制 PTS 间隔不均导致一卡一卡
 - Qt 表单按输入类型隐藏无关字段：屏幕/采集卡隐藏文件输入，VBR 禁用 CBR，copy 隐藏编码细节
 
+### 3.20 屏幕流 VLC 收流稳定性优化（2026-12-13）
+
+现象：屏幕/采集任务在 B 电脑用 VLC 组播收流时周期性卡顿、花屏、首帧慢；文件 copy 正常。
+
+定位与修复：
+
+- **VBR 实际仍按 CBR 发**：`muxrate=0` 时按 `video_bitrate×1.15` 估算并补空包，VBR 实际码率超估算时环形缓冲持续丢包（188B 粒度 → TS 连续性断裂 → 花屏）。现在 `rate_control=vbr` 且未显式填 muxrate 时不再补空包，发送端按采集节奏放行（`Pipeline::ReaderLoop()`、`Pipeline::SenderLoop()`）。
+- **"CBR" 不是真 CBR**：libx264 只设了 `bit_rate`（ABR），屏幕复杂画面易超码率。现在 CBR 下设置 `rc_max_rate/rc_buffer_size`（硬件编码器同时设 `rc_min_rate`），x264 额外加 `nal-hrd=cbr:force-cfr=1`，AMF 加 `enforce_hrd=1`（`Transcoder::InitVideo()`、`ApplyEncoderOptions()`）。
+- **编码掉帧导致时间轴变慢**：强制 CFR 按帧计数给 PTS，实际 fps 低于标称时媒体时间慢于墙钟，CBR 发不满 → 接收端缓存周期性被抽干。现在 CFR 下落后超过 2 帧就把 PTS 跳到墙钟，让 muxer 补空包（`Transcoder::EncodeFrame()`）。
+- **首帧/丢包恢复慢**：屏幕/采集默认 GOP 从 2 秒改为 1 秒；文件仍为 2 秒（`InitVideo()`）。
+- Web 任务行按 `encode.rate_control` 正确显示 `VBR 自动 / VBR（封顶）/ CBR`。
+
+本机（Intel Iris Xe / QSV，2560×1600）验证：CBR 30fps 4 Mbps 0 丢包 0 TS/CC 错误；VBR 静态桌面约 1.1 Mbps（原 CBR 补空包 4.6 Mbps）；CPU 60fps 压到 37fps 时发送仍维持 8 Mbps、0 丢包。B 端需复测；若组播仍花屏，优先排查推流机 Wi‑Fi 组播丢包（当前测试机只有 WLAN），可改有线或单播。
+
 ---
 
 ## 4. 代码地图
